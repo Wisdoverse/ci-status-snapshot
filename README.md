@@ -6,15 +6,15 @@ An agent skill for reading CI/PR/MR state cheaply. Coding agents burn tokens re-
 - a silent local watcher that polls without model turns and prints exactly one JSON event when the state actually changes,
 - a GitLab auto-merge delegation snapshot that confirms the merge is server-side delegated, or names the blocker — and, with `--enable`, turns auto-merge on under guards.
 
-Everything lives under `skills/ci-status-snapshot/`: `SKILL.md` is the agent-facing contract that Codex and Claude Code load on every trigger, and it stays lean on purpose. The deeper playbooks — `references/gitlab-triage.md` (failed/stuck GitLab jobs) and `references/merge-flow.md` (merge and auto-merge delegation) — are read on demand, only when their trigger condition is met. This README is for humans.
+For a status question, the agent follows [SKILL.md](skills/ci-status-snapshot/SKILL.md) and reports one snapshot. It loads additional instructions only when it needs to [wait for a change](skills/ci-status-snapshot/references/watch.md), [triage GitLab jobs](skills/ci-status-snapshot/references/gitlab-triage.md), or [submit, merge, or inspect delegation](skills/ci-status-snapshot/references/merge-flow.md).
 
 ## The contract
 
 | Conclusion | Means | Next move |
 | --- | --- | --- |
-| `ACTION` | A concrete blocker fixable now: failed check/pipeline, manual job, merge conflict, branch behind, changes requested. | Triage the failure, fix, push. |
+| `ACTION` | A failed check, manual job, merge conflict, outdated branch, or requested change. | Report the blocker. Fix or retry only within the requested scope. |
 | `WAIT` | Checks running, review/approval pending, merge gate still computing, or any state the classifier does not positively recognize. | Do other work; arm the watcher if the goal depends on the result. |
-| `DONE` | Positive evidence: merged/closed, or all checks green with a mergeable state (`CLEAN`/`HAS_HOOKS` on GitHub, `detailed_merge_status: mergeable` on GitLab). | Report and stop reading remote state. |
+| `DONE` | The request is merged, closed, or open with a positive merge gate and no blocking checks. | Report CI and merge state separately. An open request still needs the authorized merge. |
 
 `DONE` always requires positive evidence — an unknown or unrecognized provider state is `WAIT`, never `DONE`. A green pipeline alone is not `DONE` on GitLab: the merge gate decides — and a still-running pipeline stays `WAIT` even when that gate already says `mergeable`.
 
@@ -81,46 +81,46 @@ Do not keep a manual copy and the plugin install side by side — the skill woul
 
 ## Usage
 
-Paths below are relative to the repo; installed as a plugin, use the skill directory the host reports.
+Run the helpers in the checkout you want to inspect. Set `SKILL_DIR` to the installed skill directory. To try the examples in this repository, use `SKILL_DIR="$PWD/skills/ci-status-snapshot"`.
+
+### Read status once
+
+Choose one command. JSON includes the full `head_sha` for the watcher. Numeric GitLab IIDs use one REST request. Branches and URLs use `glab mr view`.
 
 ```bash
-cd skills/ci-status-snapshot
-
-# One-shot snapshot (provider auto-detected from the git remote)
-python3 scripts/ci_status_snapshot.py --selector 123
-python3 scripts/ci_status_snapshot.py --provider gitlab --selector 396 --json
-
-# Numeric GitLab IIDs use one REST MR request; branch and URL selectors retain `glab mr view` routing.
-
-# Project without CI: a missing pipeline / zero checks is nothing to wait for
-python3 scripts/ci_status_snapshot.py --provider github --selector 123 --allow-no-pipeline
-
-# Silent watcher: one JSON event on the first decision-relevant change
-# exit 0 = change, 2 = three consecutive errors, 3 = timeout backstop
-python3 scripts/ci_state_watch.py --provider github --selector 123 --expected-head <full-head-sha> --interval-seconds 30
-
-# GitLab auto-merge delegation snapshot (never blocks)
-# exit 0 = merged/delegated_auto_merge/waiting/no_pipeline_observed, 2 = pipeline
-# needs triage, 3 = action required, 4 = api_error — always read `result`
-python3 scripts/ci_merge_delegate.py --provider gitlab --selector 396 --json
-
-# Guarded enablement: at most one PUT for the MR's current head, only while its
-# pipeline is running and postdates the newest target-branch change; one re-read
-# decides the result (adds enable_refused / enable_not_confirmed /
-# merged_before_ci at exit 3, each with a `reason` where it has one)
-python3 scripts/ci_merge_delegate.py --provider gitlab --selector 396 --enable --json
+python3 "$SKILL_DIR/scripts/ci_status_snapshot.py" --selector 123 --json
+python3 "$SKILL_DIR/scripts/ci_status_snapshot.py" --provider gitlab --selector 396 --json
 ```
 
-The watcher requires `--selector`: without it `gh`/`glab` resolve "the PR of the current branch" on every poll, so a checkout mid-watch would silently retarget it. It stays silent when auto-merge is turned on (that is the delegation you asked for) and wakes when auto-merge is cancelled. It also wakes on a retarget and when a GitLab head pipeline appears, starts running, or is replaced — the moments `--enable` can become eligible or stale — while per-job progress stays silent.
+### Wait for a decision
 
-`--enable` sends `merge_when_pipeline_succeeds=true` and `auto_merge=true` together with the head `sha`: a GitLab server ignores a parameter it does not recognise, and a merge PUT without one merges immediately. The `sha` guards the source head only; the final re-read reports a retarget it observes, but the notes check and the PUT are not atomic against a concurrent retarget. The result table and refusal reasons are in `skills/ci-status-snapshot/references/merge-flow.md`.
+Set `head_sha` from the preceding snapshot. Omit `--expected-head` when starting without one. A pinned selector prevents checkout changes from redirecting the watcher.
 
-Pass the previous snapshot's full SHA as `--expected-head` to catch a push before
-the watcher's first read, even if CI is still pending. Without a prior snapshot,
-omit it. Error/timeout events include the target and a timestamped `last_snapshot`
-when available; that is stale context, not fresh CI evidence. The default timeout
-is a finite 7200 seconds. Existing watchers keep their original code until they
-exit; updating the skill does not restart them.
+```bash
+python3 "$SKILL_DIR/scripts/ci_state_watch.py" --provider github --selector 123 --expected-head "${head_sha:?}"
+```
+
+The watcher emits one JSON event. Exit 0 means the decision changed or the first read already needs attention. Exit 2 means three consecutive errors by default. Exit 3 means the timeout expired, by default after 7200 seconds. Errors and timeouts can include a stale `last_snapshot`. Existing watchers keep their original code until they exit.
+
+The watcher wakes on a retarget, auto-merge cancellation, or a GitLab head pipeline appearing, starting, or being replaced. Per-job progress and enabling auto-merge stay silent. A green build can also stay silent while approval is pending.
+
+### Inspect GitLab delegation
+
+Read `result` even on exit 0. For example, `delegated_auto_merge` means the provider has enabled auto-merge and the MR is still open.
+
+```bash
+python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector 396 --json
+```
+
+### Enable GitLab auto-merge
+
+Only run this command for an authorized write. It sends at most one PUT while the current head pipeline is running and postdates the latest target change.
+
+```bash
+python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector 396 --enable --json
+```
+
+The helper sends both `merge_when_pipeline_succeeds=true` and `auto_merge=true` with the source SHA it reads. A concurrent retarget can still race the write. See [the merge flow](skills/ci-status-snapshot/references/merge-flow.md) for guards, results, and exit codes.
 
 ## Tests
 
