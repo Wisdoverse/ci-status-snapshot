@@ -1,89 +1,71 @@
-# Merge and auto-merge delegation flow
+# Submit, merge, or inspect delegation
 
-Read this when the user asks to submit, merge, "merge when CI passes", or to hand the merge to GitLab auto-merge.
-`$SKILL_DIR` is defined in `SKILL.md`; the snapshot/watcher/delegate commands and their exit codes stay there.
+Separate the requested outcome from the provider's state. Submission ends when the remote PR or MR exists. Inspection is read-only. A request to enable auto-merge ends at confirmed delegation. A request to ensure a merge needs provider evidence of the merge.
 
-## Low-Token Merge Flow
+## Choose the next action
 
-When the user asks to submit, merge, or "merge when CI passes", do the remote workflow without chat polling:
+1. Confirm the repository, request, head, target, and authorization. Process dependent requests in order. Refresh siblings only if a base change affects them.
+2. Reuse fresh evidence. Otherwise take one [GitHub snapshot](../SKILL.md#take-a-snapshot) or use the GitLab delegate below. After a push, verify the new head before continuing.
+3. For a failed gate, diagnose the relevant check. For GitLab use [gitlab-triage.md](gitlab-triage.md). When a fix is in scope, reproduce and pass the failed gate locally before pushing. Amend only when requested by the workflow. Use `git push --force-with-lease` only for an authorized rewrite of that branch.
+4. Prefer provider auto-merge when policy and permissions allow. On GitLab use [guarded enablement](#enable-gitlab-auto-merge). If the user requires CI to pass first, delegate only when the server enforces those checks. Otherwise wait for positive CI evidence before merging. Never override a cancellation without authorization.
+5. For a pending outcome, follow [watch.md](watch.md). Reassess the authorized head and target on change. Never restart against unchanged `ACTION` or `DONE`. If auto-merge is already enabled on an open, mergeable request, check for a queue or provider blocker before another write. Report unresolved delegation separately from a confirmed merge.
+6. For an authorized merge of a ready request, use the project's merge strategy and match the verified source SHA. Set `number` to the PR number or MR IID and `head` to the full SHA. GitHub supports `gh pr merge "${number:?}" --match-head-commit "${head:?}"` with `--auto` for delegation. For immediate GitLab merge use `glab mr merge "${number:?}" --sha "${head:?}" --auto-merge=false`. Respect review gates and queues. Confirm the result from the response or one fresh read.
 
-1. Use one compact status/delegation snapshot before acting; reuse already-fresh fields instead of invoking both helpers on unchanged state.
-2. If CI is failed or canceled, fetch only failed/canceled jobs and the shortest useful trace tail — the recipes are in `$SKILL_DIR/references/gitlab-triage.md`.
-3. Fix locally, run the narrow gate that proves the fix, and run the formatter/linter gate that failed remotely.
-4. If the MR should stay as one clean commit, amend the existing commit and push with `git push --force-with-lease` only to the branch you just amended.
-5. After a push, verify the new head and enable auto-merge/merge-when-pipeline-succeeds when policy and permissions allow — on GitLab with `ci_merge_delegate.py --enable` (below), never a hand-written merge PUT. Reuse the mutation response when sufficient; otherwise take one delegation snapshot. If it is `WAIT`/delegated, arm one watcher with `--expected-head <that full SHA>`. Do not follow it with another status helper.
-6. If GitLab reports the MR as merged while the MR head pipeline is still pending/running, do not treat the merge as CI success. Report the split state from the snapshot instead of waiting: merged is done for Git state, CI is still pending for validation state.
-7. When cleanup is authorized, verify the exact merged source head, integration ancestry (or reviewed squash equivalence), clean owned worktree and no open dependents. Then fast-forward the repository's integration checkout if safe and remove only the proved-owned feature worktree/branch. Preserve unrelated dirt and closed-unmerged work; do not assume every repository uses `DEV`.
-8. If the user asks to ensure the MR merges, enable server-side auto-merge for the exact head (GitLab: `--enable`). Reuse the returned state or run `$SKILL_DIR/scripts/ci_merge_delegate.py` once if needed to confirm delegation, then arm the local watcher while the Goal remains unfinished. Retain its target, head and attached tool handle for handoff.
+Report merged or closed state separately from CI, including pending or failed validation after a merge. For authorized cleanup, verify the exact merged source head, integration ancestry or reviewed squash equivalence, clean owned worktree, and absence of open dependents. Fast-forward the actual integration checkout only when safe. Preserve unrelated changes and closed-unmerged work.
 
-Do not poll a running pipeline in model turns. Server-side auto-merge preserves merge intent; collect and handle the local watcher's exit event using the runtime rules in `SKILL.md`.
+## Inspect GitLab delegation
 
-## Delegation Snapshot
-
-Run the bundled GitLab auto-merge delegation helper (command in `SKILL.md`, Snapshot First) to confirm that merge is delegated to GitLab auto-merge or to surface an immediate terminal blocker.
-
-Result per exit code: `0` = nothing to do now (`result` is `merged`, `delegated_auto_merge`, `waiting`, or `no_pipeline_observed`), `2` = terminal pipeline state, triage the failed jobs, `3` = action required (`closed_unmerged`, `merge_blocked`, `pipeline_success_unmerged`, `pipeline_skipped_mergeable`, `mergeable_unmerged`), `4` = `api_error`. An open, mergeable MR with no head pipeline is `no_pipeline_observed` (CI has not appeared yet); `--allow-no-pipeline`, for projects that run no pipeline, reports it as `mergeable_unmerged` instead. Exit `0` does not mean merged — always read the `result` field. A `failed_jobs_error` field means the job list could not be fetched; it is not the same as zero failed jobs.
-
-The helper must:
-
-- Prefer non-blocking delegation after auto-merge is enabled: emit `delegated_auto_merge` and exit while CI is merely running/pending.
-- Print only compact JSON/text results. Do not print progress updates or state-change streams.
-- Exit after one snapshot unless it found an immediate terminal state.
-- Fetch failed job details only after a terminal failed/canceled/manual pipeline state, or a skipped pipeline whose merge gate is `ci_must_pass` (or a legacy server that reports no `detailed_merge_status` at all); a skipped pipeline under any other gate is not a failure.
-- Never be left running when sending the final answer.
-- If the helper cannot run, use the compact `glab api ... | jq` one-shot snapshot below. Do not replace the helper with a hand-written polling loop.
-
-## Guarded enablement (`--enable`)
+Run in a checkout of the intended GitLab host and project. Set `selector` to an MR IID or URL. The delegate uses the remote's host even for a URL on another host. Use `--project` for a project ID or path on that host. Check `CI_PROJECT_ID` if relying on inference, since it overrides the remote path for a numeric IID.
 
 ```bash
-python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" \
-  --provider gitlab \
-  --selector <mr-iid-or-url> \
-  --enable \
-  --json
+python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector "$selector" --json
 ```
 
-It makes at most four bounded calls and never retries:
+Read `result`, `state`, `sha`, `merge_status`, `auto_merge`, and `pipeline_status`. The delegate exits without waiting. Do not follow it with a second status helper on unchanged state.
 
-1. One MR read. It refuses unless the MR is open and not a draft, has a head SHA, and has an identified head pipeline for that SHA, with a creation time, whose status is exactly `running`, and the shared classifier reads the merge gate as `mergeable` or self-clearing (`ci_still_running`, `checking`, ...). A terminal pipeline returns the same `pipeline_<status>` triage result as without `--enable`.
-2. One notes page, newest first (`order_by=created_at&sort=desc&per_page=100&page=1`). The newest retarget system note must be strictly older than the head pipeline: a pipeline created before a retarget validated the old target. Two forms count: a manual retarget (`changed target branch from ...`) and the automatic one GitLab applies when the old target branch is deleted (``deleted the `x` branch. This merge request now targets the `main` branch``, matched on `this merge request now targets the`), which carries no `changed target branch` note. A full page with no retarget note (older history unread), an unreadable timestamp, or an unexpected payload refuses.
-3. Auto-merge already on: `delegated_auto_merge`, no PUT. Otherwise exactly one `PUT .../merge` with typed booleans `merge_when_pipeline_succeeds=true` **and** `auto_merge=true`, plus `sha=<head>`. Both names are sent because a server ignores a parameter it does not recognise, and a bare merge PUT merges immediately.
-4. One MR re-read decides the result, keeping any PUT error as `put_error`.
+| Result | Exit | Next decision |
+| --- | --- | --- |
+| `merged` | 0 | Report the merge and the observed pipeline status. |
+| `delegated_auto_merge` | 0 | Delegation is active. Only watch if a later outcome is required and the request is still waiting. |
+| `waiting`, `no_pipeline_observed` | 0 | Check draft, gate, and pipeline evidence. Missing CI can still appear after a push. |
+| `pipeline_<status>` | 2 | Triage failed, canceled, manual, or blocking skipped CI. Reuse `failed_jobs`. A `failed_jobs_error` means the list is unavailable. |
+| `closed_unmerged` | 3 | Report that no merge occurred. |
+| `merge_blocked` | 3 | Inspect `merge_status` and `auto_merge` separately. A conflict or requested change needs action. A pending approval such as `not_approved` can still arrive while watching. |
+| `pipeline_success_unmerged`, `pipeline_skipped_mergeable`, `mergeable_unmerged` | 3 | The MR remains open. Check the user's CI condition before an authorized merge. The last result requires the explicit no-CI exception. |
+| `api_error` | 4 | Diagnose `last_error`. Do not infer the remote outcome from an API failure. |
 
-| Result | Exit | Mutation | Meaning |
-| --- | --- | --- | --- |
-| `delegated_auto_merge` | `0` | none, or one PUT | Auto-merge is on for the same head and target. Arm the watcher. |
-| `merged` | `0` | one PUT | Merged at the checked head and target, and the head pipeline seen running has succeeded. |
-| `pipeline_<status>` | `2` | none | Terminal CI before any PUT: triage the failed jobs. |
-| `enable_refused` | `3` | none | A precondition failed; `reason` names it. |
-| `merged_before_ci` | `3` | one PUT | Merged while that pipeline was running, failed, absent or replaced, or at a different head or target (`reason` `head_changed`/`target_changed`): Git state is done, validation is not proven. |
-| `enable_not_confirmed` | `3` | one PUT | The re-read did not confirm delegation; `reason` names what it saw. |
-| `api_error` | `4` | at most one PUT | An MR, notes or re-read call failed, or the PUT failed and nothing changed. `put_attempted` says whether a PUT was sent. |
-
-`enable_refused` reasons: `state_not_open`, `draft`, `head_sha_missing`, `no_pipeline_observed`, `pipeline_metadata_missing`, `pipeline_head_mismatch`, `pipeline_not_running`, `merge_gate_blocked`, `merge_gate_unknown`, `retarget_history_incomplete`, `retarget_time_unknown`, `pipeline_before_retarget`. `enable_not_confirmed` reasons: `auto_merge_not_enabled`, `head_changed`, `target_changed`, `state_changed`.
-
-A `pipeline_not_running` refusal on a pipeline that is still created/pending is not a failure: arm the watcher and act on its event. On a pipeline that already succeeded there is nothing to delegate; merge explicitly once the snapshot is `DONE`.
-
-Limits: the `sha` parameter protects the source head only (GitLab answers 409 if it moved). Nothing makes the notes check and the PUT atomic against a concurrent retarget; the re-read reports a retarget it observes (`target_changed`), but `--enable` is not a guarantee against every target race. Servers without `detailed_merge_status` (before 15.6) are refused as `merge_gate_unknown`. `--allow-no-pipeline` does not apply: enabling always needs a running head pipeline.
-
-## GitLab caveats
-
-- `ci_merge_delegate.py` runs `glab api` against the host `glab` infers from the repo remote and never passes `--hostname`. An MR URL selector for a different host is not routed there, and `--project` does not fix it — it only changes the project path, so the same IID can be read off the wrong instance (or 404). Run the helper from a checkout of that host's project. `--project` is for project inference within the right host.
-- Legacy GitLab (before 15.6, no `detailed_merge_status`) never reports `DONE` from a green pipeline alone — the deprecated `merge_status` only proves the branches merge cleanly. Take a fresh snapshot after the merge, or upgrade the server.
-
-## Compact MR field snapshot
-
-For GitLab MRs, prefer a compact field snapshot when reporting to the user:
+If the helper is unavailable, take one read with the numeric MR IID. Legacy `merge_status` without `detailed_merge_status` cannot establish readiness.
 
 ```bash
-glab api "projects/<project_id>/merge_requests/<iid>" \
-  | jq -r '[
-      "state="+.state,
-      "sha="+.sha,
-      "auto_merge="+(.merge_when_pipeline_succeeds|tostring),
-      "merge_status="+.detailed_merge_status,
-      "pipeline_id="+(.head_pipeline.id|tostring),
-      "pipeline_status="+.head_pipeline.status,
-      "url="+.web_url
-    ] | .[]'
+set -o pipefail
+glab api "projects/:fullpath/merge_requests/$number" \
+    | jq '{state,sha,target_branch,draft,detailed_merge_status,merge_status,
+           merge_when_pipeline_succeeds,auto_merge,auto_merge_enabled,
+           head_pipeline:(.head_pipeline | {id,sha,status}),web_url}'
 ```
+
+## Enable GitLab auto-merge
+
+Use this write only for an authorized merge or delegation. Never send a hand-written merge PUT. The helper protects the head it reads when invoked. It cannot pin a previously approved SHA or prevent a concurrent retarget. If authorization is limited to a specific revision, use a merge operation that enforces that constraint.
+
+```bash
+python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector "$selector" --enable --json
+```
+
+The helper checks the following before writing.
+
+- The MR is open and ready for review. Its identified pipeline is `running`, has a creation time, and matches the source SHA. The detailed gate must be mergeable or self-clearing. `--allow-no-pipeline` cannot bypass this check.
+- The pipeline must postdate the latest manual or automatic target change. The helper reads the newest 100 notes once. A full page without a retarget, incomplete history, or unreadable comparison prevents the write.
+- If auto-merge is already enabled, the helper returns `delegated_auto_merge`. Otherwise it sends at most one PUT with the SHA and both `merge_when_pipeline_succeeds=true` and `auto_merge=true`. A bare PUT can merge immediately.
+
+After a PUT, one MR read determines the outcome. Inspect `put_attempted`, `put_error`, and `reason` when present. Never blindly retry a write, including after `api_error`.
+
+| Result | Exit | What happened |
+| --- | --- | --- |
+| `merged` | 0 | The same head and target merged and the same pipeline succeeded. |
+| `delegated_auto_merge` | 0 | Auto-merge is on for the checked head and target. Apply the requested stopping condition above. |
+| `pipeline_<status>` | 2 | CI requires triage. No PUT occurred. |
+| `enable_refused` | 3 | No PUT occurred. For `no_pipeline_observed` or a queued `pipeline_not_running`, watch if needed. For a finished pipeline, check readiness. Resolve other preconditions before trying again. |
+| `merged_before_ci` | 3 | The MR merged without proof of the same successful pipeline, head, and target. Check for `head_changed` or `target_changed`. |
+| `enable_not_confirmed` | 3 | The request changed or auto-merge was off on re-read. Reassess the reported state before acting. |
+| `api_error` | 4 | A read failed or the PUT failed without confirmed delegation. A failed confirmation read can leave the write outcome unknown. |
