@@ -381,7 +381,10 @@ SCENARIO_STUB = textwrap.dedent(
         fh.write(json.dumps(argv) + "\\n")
     with open(os.environ["GLAB_SCENARIO"], encoding="utf-8") as fh:
         scenario = json.load(fh)
-    path = argv[1] if len(argv) > 1 else ""
+    if len(argv) > 3 and argv[1] == "--hostname":
+        path = argv[3]
+    else:
+        path = argv[1] if len(argv) > 1 else ""
     if "--method" in argv:
         key = "put"
     elif "/notes?" in path:
@@ -441,7 +444,13 @@ def mr_body(**overrides: object) -> dict[str, object]:
     return body
 
 
-def run_scenario(scenario: dict[str, object], *flags: str, as_json: bool = True) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+def run_scenario(
+    scenario: dict[str, object],
+    *flags: str,
+    as_json: bool = True,
+    project: str | None = "115",
+    selector: str = "396",
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     with tempfile.TemporaryDirectory() as tmp:
         temp_dir = Path(tmp)
         stub = temp_dir / "glab"
@@ -453,7 +462,9 @@ def run_scenario(scenario: dict[str, object], *flags: str, as_json: bool = True)
         env["PATH"] = f"{temp_dir}{os.pathsep}{env['PATH']}"
         env["GLAB_SCENARIO"] = str(temp_dir / "scenario.json")
         env["GLAB_LOG"] = str(log)
-        cmd = [sys.executable, str(SCRIPT), "--provider", "gitlab", "--project", "115", "--selector", "396", *flags]
+        cmd = [sys.executable, str(SCRIPT), "--provider", "gitlab", "--selector", selector, *flags]
+        if project is not None:
+            cmd.extend(["--project", project])
         if as_json:
             cmd.append("--json")
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
@@ -506,9 +517,90 @@ def test_delegate_mergeable_no_pipeline_and_optout() -> None:
 
 
 
+def test_delegate_stale_head_pipeline_is_not_trusted() -> None:
+    stale_sha = "b" * 40
+    for overrides in [
+        {"head_pipeline": pipeline(sha=stale_sha, status="success"), "detailed_merge_status": "mergeable"},
+        {
+            "head_pipeline": pipeline(sha=stale_sha, status="success"),
+            "detailed_merge_status": "mergeable",
+            "merge_when_pipeline_succeeds": True,
+        },
+        {"head_pipeline": pipeline(sha=stale_sha, status="failed"), "detailed_merge_status": "ci_must_pass"},
+        {"head_pipeline": pipeline(sha=stale_sha, status="failed"), "detailed_merge_status": "mergeable"},
+    ]:
+        for flags in [(), ("--allow-no-pipeline",)]:
+            proc, calls = run_scenario({"mr": [ok(mr_body(**overrides))]}, *flags)
+            assert proc.returncode == 0, (overrides, flags, proc.stderr or proc.stdout)
+            payload = result_of(proc)
+            assert payload["result"] == "no_pipeline_observed", (overrides, flags, payload)
+            assert payload["pipeline_id"] is None and payload["pipeline_status"] == "unknown", payload
+            assert sorted(payload) == sorted(BASE_KEYS), payload
+            assert calls == [MR_GET], calls
+
+    # MR-level blockers still classify accurately when the head pipeline is stale
+    for overrides, expected_code, expected_result in [
+        ({"head_pipeline": pipeline(sha=stale_sha, status="success"), "detailed_merge_status": "conflict"}, 3, "merge_blocked"),
+        ({"head_pipeline": pipeline(sha=stale_sha, status="success"), "detailed_merge_status": "not_approved"}, 3, "merge_blocked"),
+        ({"head_pipeline": pipeline(sha=stale_sha, status="failed"), "draft": True}, 0, "waiting"),
+    ]:
+        proc, calls = run_scenario({"mr": [ok(mr_body(**overrides))]})
+        assert proc.returncode == expected_code, (overrides, proc.stderr or proc.stdout)
+        payload = result_of(proc)
+        assert payload["result"] == expected_result, (overrides, payload)
+        assert payload["pipeline_id"] is None and payload["pipeline_status"] == "unknown", payload
+        assert sorted(payload) == sorted(BASE_KEYS), payload
+        assert calls == [MR_GET], calls
+
+
+def test_delegate_url_selector_routes_hostname() -> None:
+    url = "https://gitlab.other.example/group/sub/repo/-/merge_requests/396"
+    expected_mr = ["api", "--hostname", "gitlab.other.example", "projects/group%2Fsub%2Frepo/merge_requests/396"]
+    expected_jobs = [
+        "api",
+        "--hostname",
+        "gitlab.other.example",
+        "projects/group%2Fsub%2Frepo/pipelines/123/jobs?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual",
+    ]
+    proc, calls = run_scenario(
+        {"mr": [ok(mr_body(merge_when_pipeline_succeeds=True))]},
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert result_of(proc)["result"] == "delegated_auto_merge", proc.stdout
+    assert calls == [expected_mr], calls
+
+    # jobs lookup and --enable calls also carry --hostname
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body(head_pipeline=pipeline(status="failed"), detailed_merge_status="ci_must_pass"))],
+            "jobs": [ok([{"id": 10, "name": "unit", "stage": "test", "status": "failed"}])],
+        },
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 2, proc.stderr or proc.stdout
+    assert calls == [expected_mr, expected_jobs], calls
+
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body(merge_when_pipeline_succeeds=True))],
+            "notes": [ok([])],
+            "put": [ok(mr_body(merge_when_pipeline_succeeds=True))],
+        },
+        "--enable",
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert result_of(proc)["result"] == "delegated_auto_merge", proc.stdout
+    assert len(calls) == 4 and all(call[:3] == ["api", "--hostname", "gitlab.other.example"] for call in calls), calls
+
+
 # --- --enable -----------------------------------------------------------------
 
-JOBS_GET = ["api", "projects/115/pipelines/123/jobs?per_page=100"]
+JOBS_GET = ["api", "projects/115/pipelines/123/jobs?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual"]
 PUT_PAIRS = [
     ("--method", "PUT"),
     ("--field", "merge_when_pipeline_succeeds=true"),
@@ -572,6 +664,7 @@ def test_enable_refuses_ineligible_mr() -> None:
         ({"head_pipeline": pipeline(status="")}, "pipeline_metadata_missing"),
         ({"head_pipeline": pipeline(created_at=None)}, "pipeline_metadata_missing"),
         ({"head_pipeline": pipeline(sha="b" * 40)}, "pipeline_head_mismatch"),
+        ({"head_pipeline": pipeline(sha="b" * 40, status="failed")}, "pipeline_head_mismatch"),
         ({"head_pipeline": pipeline(status="pending")}, "pipeline_not_running"),
         ({"head_pipeline": pipeline(status="created")}, "pipeline_not_running"),
         ({"head_pipeline": pipeline(status="success")}, "pipeline_not_running"),
@@ -715,6 +808,7 @@ def test_enable_already_enabled_is_idempotent() -> None:
     # an existing auto-merge never bypasses eligibility
     for overrides, reason in [
         ({"head_pipeline": pipeline(sha="b" * 40)}, "pipeline_head_mismatch"),
+        ({"head_pipeline": pipeline(sha="b" * 40, status="failed")}, "pipeline_head_mismatch"),
         ({"head_pipeline": pipeline(status="success")}, "pipeline_not_running"),
     ]:
         proc, calls, payload = enable(mr_body(merge_when_pipeline_succeeds=True, **overrides))
