@@ -13,6 +13,8 @@ Run each command from the target checkout and set `SKILL_DIR` to the directory c
 - **Submit, merge, or inspect delegation.** Read [merge-flow.md](references/merge-flow.md) first. For GitLab merge decisions, use the delegate instead of the status snapshot.
 - **Continue an active task.** Reuse a sufficient snapshot or mutation response. Read [watch.md](references/watch.md) before launching or resuming the watcher and when handling its exit. Use `event.current` immediately. Treat `last_snapshot` as stale. Keep the task active while it depends on the result.
 
+When `pstack` is active in `poteto-mode`, let its `watch-pr`, `babysit`, and `shipping` workflows handle GitHub PRs and stacks, and use `ci-status-snapshot` for GitLab MRs or standalone one-shot snapshots.
+
 Only the attached `ci_state_watch.py` may poll. Never loop through model turns, sleeps, streaming CLI watches, reminders, scheduled turns, or polling subagents. Use one helper per decision. Read again only after a push, retry, cancellation, auto-merge change, watcher event, explicit refresh request, or when a write needs fresh head verification.
 
 ## Take a snapshot

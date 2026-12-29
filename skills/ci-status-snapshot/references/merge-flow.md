@@ -15,13 +15,13 @@ Report merged or closed state separately from CI, including pending or failed va
 
 ## Inspect GitLab delegation
 
-Run in a checkout of the intended GitLab host and project. Set `selector` to an MR IID or URL. The delegate uses the remote's host even for a URL on another host. Use `--project` for a project ID or path on that host. Check `CI_PROJECT_ID` if relying on inference, since it overrides the remote path for a numeric IID.
+Set `selector` to an MR IID or URL. An MR URL selector passes `--hostname <host>` to `glab api`. A numeric IID selector uses the checkout's remote host. Use `--project` or `CI_PROJECT_ID` to select the project on that host. Check `CI_PROJECT_ID` if you omit `--project`, because `CI_PROJECT_ID` overrides the remote path for a numeric IID.
 
 ```bash
 python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector "$selector" --json
 ```
 
-Read `result`, `state`, `sha`, `merge_status`, `auto_merge`, and `pipeline_status`. The delegate exits without waiting. Do not follow it with a second status helper on unchanged state.
+Read `result`, `state`, `sha`, `merge_status`, `auto_merge`, and `pipeline_status`. The delegate exits without waiting. Do not follow it with a second status helper on unchanged state. If `head_pipeline` has a SHA that differs from the MR head, read-only mode reports `no_pipeline_observed`. Under `--enable`, the same mismatch returns `enable_refused` with reason `pipeline_head_mismatch`.
 
 | Result | Exit | Next decision |
 | --- | --- | --- |

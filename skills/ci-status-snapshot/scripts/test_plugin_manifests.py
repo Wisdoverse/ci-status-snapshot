@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -136,6 +137,13 @@ def test_relative_markdown_links_resolve() -> None:
                 continue
             resolved = (doc.parent / rel).resolve()
             assert resolved.is_file(), f"broken relative link {target!r} in {doc}"
+
+
+def test_python_scripts_compile() -> None:
+    scripts = sorted((SKILL_DIR / "scripts").glob("*.py"))
+    assert scripts, f"no python scripts found in {SKILL_DIR / 'scripts'}"
+    for script in scripts:
+        ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
 
 
 if __name__ == "__main__":

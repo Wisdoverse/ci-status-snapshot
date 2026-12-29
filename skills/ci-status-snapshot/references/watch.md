@@ -6,11 +6,16 @@ Use the attached watcher only while the task needs a later result. A request to 
 
 1. Retain the checkout, provider, PR or MR number, head, target branch, delegation state, and tool handle across handoffs. Reuse a live watcher for the same repository, request, and head. Confirm it exited before replacing it.
 2. Check how the runtime delivers results before launch. Use an attached invocation that can last for the intended wait. Never detach with `nohup`, `&`, or a separate terminal. If the runtime cannot deliver or retrieve the result, report the limitation and retain the unfinished target and head.
-3. Set `provider` to `github` or `gitlab`. Pin `number` to the PR number or MR IID in this checkout. Pass the full snapshot `head_sha` or delegate `sha` as `head`. Omit `--expected-head` only without a prior snapshot. Carry over any justified `--allow-no-pipeline`.
+3. Set `provider` to `github` or `gitlab`. Pin `number` to the PR number or MR IID in this checkout. Pass the full snapshot `head_sha`, delegate `sha`, or pushed commit SHA as `head`. Use `--expected-head "$head"` for a handoff from a prior snapshot of that head. The watcher wakes immediately if the remote head already moved. Use `--await-head "$head"` right after `git push` of `$head`. The watcher waits up to `--await-head-seconds` for the remote PR or MR to show the new SHA instead of waking early on the previous head. The default grace window is 30 seconds. If the head never arrives before the grace window ends, the watcher emits `reason: "head_not_observed"`. The `--expected-head` and `--await-head` flags are mutually exclusive. Omit both flags only without a prior snapshot or pushed head. Carry over any justified `--allow-no-pipeline`.
 
 ```bash
+# Handoff from a prior snapshot
 python3 "$SKILL_DIR/scripts/ci_state_watch.py" \
     --provider "$provider" --selector "${number:?}" --expected-head "$head"
+
+# Watch right after git push
+python3 "$SKILL_DIR/scripts/ci_state_watch.py" \
+    --provider "$provider" --selector "${number:?}" --await-head "$head"
 ```
 
 Keep the default 30-second interval and 7200-second timeout unless the task needs a different budget. Only `--timeout-seconds 0` disables the limit. Use it only with guaranteed cleanup.
