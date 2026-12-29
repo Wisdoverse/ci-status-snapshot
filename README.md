@@ -96,7 +96,7 @@ Run the helpers in the checkout you want to inspect. Set `SKILL_DIR` to the inst
 
 ### Read status once
 
-Choose one command. JSON includes the full `head_sha` for the watcher. Numeric GitLab IIDs use one REST request. Branches and URLs use `glab mr view`.
+Choose one command. JSON includes the full `head_sha` for the watcher. Numeric GitLab IIDs and MR URLs use one REST request. Branch selectors use `glab mr view`.
 
 ```bash
 python3 "$SKILL_DIR/scripts/ci_status_snapshot.py" --selector 123 --json
@@ -150,7 +150,7 @@ python3 -m pytest skills/ci-status-snapshot/scripts -q
 
 Provider auto-detection checks `/-/merge_requests/` and `/pull/` URLs, `github` or `gitlab` in the `origin` URL, and the `GITLAB_HOST`, `CI_SERVER_HOST`, or `GH_HOST` environment variables. Self-hosted setups that match none of those signals need an explicit `--provider`.
 
-In `ci_merge_delegate.py`, MR URL selectors pass `--hostname` to `glab api`. Numeric IID selectors still run against the checkout's GitLab host, so run them from a checkout of that host's project.
+In `ci_status_snapshot.py` and `ci_merge_delegate.py`, MR URL selectors pass `--hostname` to `glab api`. Numeric IID selectors still run against the checkout's GitLab host, so run them from a checkout of that host's project.
 
 GitLab servers older than 15.6 have no `detailed_merge_status`, and the deprecated `merge_status` only proves that the branches merge cleanly. Those MRs never reach `DONE` from a green pipeline. Snapshot again after the merge, or upgrade the server.
 

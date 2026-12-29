@@ -12,6 +12,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILL_DIR = REPO_ROOT / "skills" / "ci-status-snapshot"
 MAX_SKILL_BYTES = 24_000
+MAX_DESCRIPTION_CHARS = 1024
+REQUIRED_SCRIPTS = (
+    "ci_status_snapshot.py",
+    "ci_state_watch.py",
+    "ci_merge_delegate.py",
+)
 
 AGY_SCHEMA_URL = "https://antigravity.google/schemas/v1/plugin.json"
 AGY_ALLOWED_KEYS = {
@@ -35,6 +41,7 @@ FORBIDDEN_DISPLAY_PREFIXES = ("antigravity", "gemini", "claude", "cursor")
 KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -88,10 +95,18 @@ def test_plugin_manifests_stay_in_sync() -> None:
             f"codex={codex.get(field)!r}, antigravity={agy.get(field)!r}"
         )
     assert agy["name"] == "ci-status-snapshot"
+
+    codex_skills = codex.get("skills")
+    assert isinstance(codex_skills, str) and codex_skills.strip(), f"codex skills path missing: {codex_skills!r}"
+    assert (REPO_ROOT / codex_skills).resolve().is_dir(), f"codex skills dir missing: {codex_skills!r}"
+
     plugins = marketplace.get("plugins")
-    assert isinstance(plugins, list) and any(
-        isinstance(item, dict) and item.get("name") == "ci-status-snapshot" for item in plugins
-    ), "marketplace.json missing ci-status-snapshot entry"
+    assert isinstance(plugins, list), "marketplace.json plugins must be a list"
+    entry = next((item for item in plugins if isinstance(item, dict) and item.get("name") == "ci-status-snapshot"), None)
+    assert entry is not None, "marketplace.json missing ci-status-snapshot entry"
+    source = entry.get("source")
+    assert isinstance(source, str) and source.strip(), f"marketplace source missing: {source!r}"
+    assert (REPO_ROOT / source).resolve().is_dir(), f"marketplace source dir missing: {source!r}"
 
 
 def test_antigravity_manifest_schema() -> None:
@@ -104,6 +119,32 @@ def test_antigravity_manifest_schema() -> None:
     display = agy.get("displayName")
     assert isinstance(display, str) and display.strip(), "displayName must be a non-empty string"
     assert not display.strip().lower().startswith(FORBIDDEN_DISPLAY_PREFIXES), display
+
+    for field in ("description", "version", "homepage", "repository", "license"):
+        value = agy.get(field)
+        assert isinstance(value, str) and value.strip(), f"{field} must be a non-empty string: {value!r}"
+
+    author = agy.get("author")
+    assert isinstance(author, dict), f"author must be an object: {author!r}"
+    assert isinstance(author.get("name"), str) and author["name"].strip(), f"author.name invalid: {author!r}"
+    if "url" in author:
+        assert isinstance(author["url"], str) and author["url"].strip(), f"author.url invalid: {author!r}"
+
+    if "disabled" in agy:
+        assert isinstance(agy["disabled"], bool), f"disabled must be boolean: {agy['disabled']!r}"
+
+    if "keywords" in agy:
+        keywords = agy["keywords"]
+        assert isinstance(keywords, list) and keywords and all(
+            isinstance(kw, str) and kw.strip() for kw in keywords
+        ), f"keywords must be a non-empty list of strings: {keywords!r}"
+
+    if "skills" in agy:
+        skills_val = agy["skills"]
+        paths = [skills_val] if isinstance(skills_val, str) else skills_val
+        assert isinstance(paths, list) and paths and all(
+            isinstance(p, str) and (REPO_ROOT / p).resolve().exists() for p in paths
+        ), f"invalid skills field: {skills_val!r}"
 
     prompts = agy.get("suggestedPrompts")
     assert isinstance(prompts, list) and 1 <= len(prompts) <= 3, prompts
@@ -122,26 +163,50 @@ def test_skill_frontmatter_and_size() -> None:
 
     fields = parse_frontmatter(raw_bytes.decode("utf-8"))
     assert fields.get("name") == SKILL_DIR.name, f"frontmatter name mismatch: {fields.get('name')!r}"
-    assert fields.get("description"), "frontmatter description must be non-empty"
+    description = fields.get("description", "")
+    assert 1 <= len(description) <= MAX_DESCRIPTION_CHARS, (
+        f"frontmatter description length {len(description)} must be in 1..{MAX_DESCRIPTION_CHARS}"
+    )
+
+
+def heading_anchors(doc: Path) -> set[str]:
+    text = FENCE_RE.sub("", doc.read_text(encoding="utf-8"))
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    for raw_heading in HEADING_RE.findall(text):
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw_heading)
+        cleaned = cleaned.replace("`", "").strip().lower()
+        slug = re.sub(r"[^\w\s-]", "", cleaned).replace(" ", "-")
+        if not slug:
+            continue
+        seen = counts.get(slug, 0)
+        anchors.add(slug if seen == 0 else f"{slug}-{seen}")
+        counts[slug] = seen + 1
+    return anchors
 
 
 def test_relative_markdown_links_resolve() -> None:
     docs = [REPO_ROOT / "README.md", SKILL_DIR / "SKILL.md", *sorted((SKILL_DIR / "references").glob("*.md"))]
+    anchor_cache: dict[Path, set[str]] = {}
     for doc in docs:
         text = FENCE_RE.sub("", doc.read_text(encoding="utf-8"))
         for target in LINK_RE.findall(text):
-            if target.startswith("#") or "://" in target or target.startswith(("mailto:", "customization:", "antigravity:")):
+            if "://" in target or target.startswith(("mailto:", "customization:", "antigravity:")):
                 continue
-            rel = target.split("#", 1)[0]
-            if not rel:
-                continue
-            resolved = (doc.parent / rel).resolve()
+            rel, _, fragment = target.partition("#")
+            resolved = doc.resolve() if not rel else (doc.parent / rel).resolve()
             assert resolved.is_file(), f"broken relative link {target!r} in {doc}"
+            if fragment:
+                anchors = anchor_cache.setdefault(resolved, heading_anchors(resolved))
+                assert fragment in anchors, f"broken anchor #{fragment} in {target!r} from {doc} (have {sorted(anchors)})"
 
 
 def test_python_scripts_compile() -> None:
-    scripts = sorted((SKILL_DIR / "scripts").glob("*.py"))
-    assert scripts, f"no python scripts found in {SKILL_DIR / 'scripts'}"
+    scripts_dir = SKILL_DIR / "scripts"
+    for name in REQUIRED_SCRIPTS:
+        assert (scripts_dir / name).is_file(), f"missing required script: {scripts_dir / name}"
+    scripts = sorted(scripts_dir.glob("*.py"))
+    assert scripts, f"no python scripts found in {scripts_dir}"
     for script in scripts:
         ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
 

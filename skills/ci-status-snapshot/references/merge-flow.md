@@ -9,7 +9,7 @@ Separate the requested outcome from the provider's state. Submission ends when t
 3. For a failed gate, diagnose the relevant check. For GitLab use [gitlab-triage.md](gitlab-triage.md). When a fix is in scope, reproduce and pass the failed gate locally before pushing. Amend only when requested by the workflow. Use `git push --force-with-lease` only for an authorized rewrite of that branch.
 4. Prefer provider auto-merge when policy and permissions allow. On GitLab use [guarded enablement](#enable-gitlab-auto-merge). If the user requires CI to pass first, delegate only when the server enforces those checks. Otherwise wait for positive CI evidence before merging. Never override a cancellation without authorization.
 5. For a pending outcome, follow [watch.md](watch.md). Reassess the authorized head and target on change. Never restart against unchanged `ACTION` or `DONE`. If auto-merge is already enabled on an open, mergeable request, check for a queue or provider blocker before another write. Report unresolved delegation separately from a confirmed merge.
-6. For an authorized merge of a ready request, use the project's merge strategy and match the verified source SHA. Set `number` to the PR number or MR IID and `head` to the full SHA. GitHub supports `gh pr merge "${number:?}" --match-head-commit "${head:?}"` with `--auto` for delegation. For immediate GitLab merge use `glab mr merge "${number:?}" --sha "${head:?}" --auto-merge=false`. Respect review gates and queues. Confirm the result from the response or one fresh read.
+6. For an authorized merge of a ready request, use the project's merge strategy and match the verified source SHA. Set `number` to the PR number or MR IID and `head` to the full SHA. GitHub supports `gh pr merge "${number:?}" --match-head-commit "${head:?}"` with `--auto` for delegation. For immediate GitLab merge use `glab mr merge "${number:?}" --sha "${head:?}" --auto-merge=false --yes`. Respect review gates and queues. Confirm the result from the response or one fresh read.
 
 Report merged or closed state separately from CI, including pending or failed validation after a merge. For authorized cleanup, verify the exact merged source head, integration ancestry or reviewed squash equivalence, clean owned worktree, and absence of open dependents. Fast-forward the actual integration checkout only when safe. Preserve unrelated changes and closed-unmerged work.
 
@@ -64,7 +64,7 @@ After a PUT, one MR read determines the outcome. Inspect `put_attempted`, `put_e
 | --- | --- | --- |
 | `merged` | 0 | The same head and target merged and the same pipeline succeeded. |
 | `delegated_auto_merge` | 0 | Auto-merge is on for the checked head and target. Apply the requested stopping condition above. |
-| `pipeline_<status>` | 2 | CI requires triage. No PUT occurred. |
+| `pipeline_<status>` | 2 | CI requires triage. Check `put_attempted` for whether a PUT ran before CI reached that state. |
 | `enable_refused` | 3 | No PUT occurred. For `no_pipeline_observed` or a queued `pipeline_not_running`, watch if needed. For a finished pipeline, check readiness. Resolve other preconditions before trying again. |
 | `merged_before_ci` | 3 | The MR merged without proof of the same successful pipeline, head, and target. Check for `head_changed` or `target_changed`. |
 | `enable_not_confirmed` | 3 | The request changed or auto-merge was off on re-read. Reassess the reported state before acting. |

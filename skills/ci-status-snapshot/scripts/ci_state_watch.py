@@ -42,6 +42,7 @@ def take_snapshot(provider: str, selector: str, allow_no_pipeline: bool = False)
 # BLOCKED -> CLEAN, conflicts) still wakes.
 TRANSIENT_MERGE_STATES = frozenset({
     "checking",
+    "ci_must_pass",
     "ci_still_running",
     "approvals_syncing",
     "unchecked",
@@ -92,12 +93,14 @@ def fingerprint(snapshot: dict[str, Any], solid_merge_state: Any) -> str:
     # merge-gate states, which carry the last solid value instead (see
     # TRANSIENT_MERGE_STATES). auto_merge is not here either: watch() tracks it
     # separately so that only its cancellation wakes.
+    raw_head = snapshot.get("head_sha")
+    normalized_head = raw_head.strip().lower() if isinstance(raw_head, str) else raw_head
     stable = {
         "provider": snapshot.get("provider"),
         "number": snapshot.get("number"),
         "conclusion": snapshot.get("conclusion"),
         "state": snapshot.get("state"),
-        "head_sha": snapshot.get("head_sha"),
+        "head_sha": normalized_head,
         "target": snapshot.get("target"),
         "pipeline": pipeline_phase(snapshot),
         "review": snapshot.get("review"),
@@ -133,17 +136,20 @@ def watch(
     last_snapshot: dict[str, Any] | None = None
 
     while True:
-        stale_snapshot: dict[str, Any] | None = None
         try:
             current = dict(snapshot_fn())
             current["snapshot_time_utc"] = datetime.now(timezone.utc).isoformat()
-            if (expected_head is not None or await_head is not None) and not current.get("head_sha"):
+            if (expected_head is not None or await_head is not None) and not str(current.get("head_sha") or "").strip():
                 raise RuntimeError("snapshot has no head SHA to verify the watcher handoff")
             last_snapshot = current
             errors = 0
             last_error = ""
-            if baseline is None and await_head is not None and str(current["head_sha"]).lower() != await_head.lower():
-                stale_snapshot = current
+            if (
+                baseline is None
+                and await_head is not None
+                and str(current["head_sha"]).strip().lower() != await_head.strip().lower()
+            ):
+                pass
             else:
                 if not is_transient_merge_state(current.get("merge_state")):
                     solid_merge_state = current.get("merge_state")
@@ -156,7 +162,10 @@ def watch(
                     # WAIT can remain WAIT while a push replaces the reviewed head
                     # between the caller's snapshot and our first read. Do not
                     # silently adopt that new head as the baseline.
-                    if expected_head is not None and current["head_sha"] != expected_head:
+                    if (
+                        expected_head is not None
+                        and str(current["head_sha"]).strip().lower() != expected_head.strip().lower()
+                    ):
                         return {"event": "change", "initial": True, "reason": "head_changed",
                                 "expected_head": expected_head, "current": current}, 0
                     # Guard against the snapshot->arm race: if state already left
@@ -181,14 +190,18 @@ def watch(
                         "error": last_error, "last_snapshot": last_snapshot}, 2
 
         elapsed = monotonic_fn() - started
-        if stale_snapshot is not None:
+        if baseline is None and await_head is not None:
             grace = min(await_head_seconds, timeout_seconds) if timeout_seconds > 0 else await_head_seconds
             if elapsed >= grace:
                 if timeout_seconds > 0 and elapsed >= timeout_seconds:
                     return {"event": "timeout", "elapsed_seconds": round(elapsed, 3), "total_errors": total_errors,
                             "last_error": last_error, "last_snapshot": last_snapshot}, 3
-                return {"event": "change", "initial": True, "reason": "head_not_observed",
-                        "await_head": await_head, "current": stale_snapshot}, 0
+                if last_snapshot is not None:
+                    return {"event": "change", "initial": True, "reason": "head_not_observed",
+                            "await_head": await_head, "current": last_snapshot}, 0
+                return {"event": "error", "consecutive_errors": errors, "total_errors": total_errors,
+                        "error": last_error or "await-head grace window expired without a snapshot",
+                        "last_snapshot": None}, 2
             sleep_fn(min(interval_seconds, grace - elapsed))
             continue
         if timeout_seconds > 0:
@@ -238,6 +251,9 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    args.selector = args.selector.strip()
+    if not args.selector or args.selector.startswith("-"):
+        parser.error("selector must be non-empty and must not start with '-'")
     if args.expected_head is not None:
         args.expected_head = _validate_sha(args.expected_head, "expected head", parser)
     if args.await_head is not None:

@@ -26,7 +26,13 @@ from urllib.parse import quote, urlparse
 
 # One decision, one set of state tables: this helper names its results from the
 # same classifier the snapshot uses, so a provider enum change is a one-file fix.
-from ci_status_snapshot import PENDING_STATES, SUCCESS_STATES, classify_gitlab, gitlab_auto_merge_enabled
+from ci_status_snapshot import (
+    PENDING_STATES,
+    SUCCESS_STATES,
+    classify_gitlab,
+    gitlab_auto_merge_enabled,
+    parse_gitlab_mr_url,
+)
 
 
 def run(cmd: list[str], timeout: int = 25) -> tuple[int, str, str]:
@@ -90,16 +96,6 @@ def load_json_or_die(raw: str, source: str) -> Any:
         raise SystemExit(f"Could not parse JSON from {source}: {exc}") from exc
 
 
-def parse_gitlab_url(value: str) -> tuple[str | None, str | None, str | None]:
-    parsed = urlparse(value)
-    match = re.search(r"/-/merge_requests/(\d+)(?:/|$)", parsed.path)
-    if not match:
-        return None, None, None
-    project_path = parsed.path[: match.start()].strip("/")
-    hostname = parsed.hostname or None if parsed.scheme.lower() in {"http", "https"} else None
-    return hostname, project_path or None, match.group(1)
-
-
 def project_from_remote() -> str:
     remote = git_value(["config", "--get", "remote.origin.url"])
     if not remote:
@@ -119,19 +115,30 @@ def project_from_remote() -> str:
 
 
 def resolve_target(project: str | None, selector: str) -> tuple[str | None, str, str]:
-    url_hostname, url_project, url_mr = parse_gitlab_url(selector)
-    mr = url_mr or selector
-    if not re.fullmatch(r"\d+", mr):
+    raw_selector = selector.strip()
+    if not raw_selector or raw_selector.startswith("-"):
         raise SystemExit("--selector must be a GitLab MR IID or MR URL")
+    raw_project = project.strip() if project is not None else None
+    if raw_project is not None and (not raw_project or raw_project.startswith("-")):
+        raise SystemExit("--project must be non-empty and must not start with '-'")
 
-    resolved_project = project or url_project or os.environ.get("CI_PROJECT_ID") or project_from_remote()
-    if not resolved_project:
+    parsed_url = parse_gitlab_mr_url(raw_selector)
+    if parsed_url is not None:
+        url_hostname, url_project, mr = parsed_url
+    else:
+        url_hostname, url_project, mr = None, None, raw_selector
+        if not re.fullmatch(r"[0-9]+", mr):
+            raise SystemExit("--selector must be a GitLab MR IID or MR URL")
+
+    env_project = (os.environ.get("CI_PROJECT_ID") or "").strip()
+    resolved_project = raw_project or url_project or env_project or project_from_remote()
+    if not resolved_project or resolved_project.startswith("-"):
         raise SystemExit("Could not determine GitLab project; pass --project <id-or-path>")
     return url_hostname, resolved_project, mr
 
 
 def project_api_id(project: str) -> str:
-    if re.fullmatch(r"\d+", project):
+    if re.fullmatch(r"[0-9]+", project):
         return project
     return quote(project, safe="")
 
@@ -175,13 +182,11 @@ def failed_jobs(
         return None, str(exc)
     if code != 0:
         return None, err or f"glab api exited {code}"
-    if not isinstance(data, list):
-        return None, "unexpected jobs payload: expected a JSON list"
+    if not isinstance(data, list) or not all(isinstance(job, dict) for job in data):
+        return None, "unexpected jobs payload: expected a JSON list of objects"
 
     jobs: list[dict[str, Any]] = []
     for job in data:
-        if not isinstance(job, dict):
-            continue
         if norm(job.get("status")) not in {"failed", "canceled", "cancelled", "manual"}:
             continue
         jobs.append(
@@ -243,13 +248,18 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
         # api_error like any other, not a bare exit 1 outside the 0/2/3/4 contract
         code, data, err = 1, None, str(exc)
     if code != 0 or not isinstance(data, dict):
+        last_error = err or (
+            "unexpected merge request payload: expected a JSON object"
+            if code == 0
+            else f"glab api exited {code}"
+        )
         print_result(
             {
                 "result": "api_error",
                 "provider": "gitlab",
                 "project": project,
                 "mr": int(mr),
-                "last_error": err,
+                "last_error": last_error,
                 "snapshot_time_utc": utc_now(),
             },
             args.json,
@@ -265,7 +275,7 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
     # A head_pipeline for an older commit is treated as no pipeline for the new
     # head (never allowing --allow-no-pipeline to promote it), while MR-level
     # blockers like conflict/not_approved/draft still classify accurately.
-    stale_pipeline = norm(data.get("state")) == "opened" and is_pipeline_head_mismatch(data, head_pipeline(data))
+    stale_pipeline = norm(data.get("state")) not in {"merged", "closed"} and is_pipeline_head_mismatch(data, head_pipeline(data))
     if stale_pipeline:
         result["pipeline_id"] = None
         result["pipeline_status"] = "unknown"
@@ -445,7 +455,9 @@ def eligibility_refusal(data: dict[str, Any]) -> str:
         False,
         pipeline_observed=True,
     )
-    if gate in {"merge_gate", "human_gate"}:
+    if gate == "draft":
+        return "draft"
+    if gate in {"merge_gate", "human_gate", "not_open"}:
         return "merge_gate_blocked"
     if gate not in {"mergeable", "merge_gate_pending"}:
         return "merge_gate_unknown"
@@ -455,8 +467,10 @@ def eligibility_refusal(data: dict[str, Any]) -> str:
 def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[str, int, str]:
     """(result, exit code, reason) from the single post-PUT read."""
     state = norm(after.get("state"))
-    head_changed = text(after.get("sha")) != text(before.get("sha"))
+    head_changed = text(after.get("sha")).lower() != text(before.get("sha")).lower()
     target_changed = first(after, "target_branch", "targetBranch") != first(before, "target_branch", "targetBranch")
+    before_pipe = head_pipeline(before)
+    after_pipe = head_pipeline(after)
     if state == "merged":
         # merged is Git state, not validation: only the head and target that
         # were checked, merged after the same pipeline we saw running turned
@@ -465,9 +479,18 @@ def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[st
             return "merged_before_ci", 3, "head_changed"
         if target_changed:
             return "merged_before_ci", 3, "target_changed"
-        pipeline = head_pipeline(after)
-        same = first(pipeline, "id", "iid") == first(head_pipeline(before), "id", "iid")
-        if same and norm(pipeline.get("status")) in SUCCESS_STATES:
+        before_id = before_pipe.get("id")
+        after_id = after_pipe.get("id")
+        if before_id is None and after_id is None:
+            before_id = before_pipe.get("iid")
+            after_id = after_pipe.get("iid")
+        same = (
+            before_id is not None
+            and after_id == before_id
+            and not is_pipeline_head_mismatch(after, after_pipe)
+        )
+        after_status = norm(first(after_pipe, "status", "detailedStatus", "detailed_status"))
+        if same and after_status in SUCCESS_STATES:
             return "merged", 0, ""
         return "merged_before_ci", 3, ""
     if state != "opened":
@@ -476,9 +499,44 @@ def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[st
         return "enable_not_confirmed", 3, "head_changed"
     if target_changed:
         return "enable_not_confirmed", 3, "target_changed"
-    if gitlab_auto_merge_enabled(after):
-        return "delegated_auto_merge", 0, ""
-    return "enable_not_confirmed", 3, "auto_merge_not_enabled"
+    if not gitlab_auto_merge_enabled(after):
+        return "enable_not_confirmed", 3, "auto_merge_not_enabled"
+    if first(after_pipe, "id", "iid") is None:
+        return "enable_not_confirmed", 3, "no_pipeline_observed"
+    if is_pipeline_head_mismatch(after, after_pipe):
+        return "enable_not_confirmed", 3, "pipeline_head_mismatch"
+    after_status = norm(first(after_pipe, "status", "detailedStatus", "detailed_status"))
+    detailed_merge = norm(first(after, "detailed_merge_status", "detailedMergeStatus"))
+    merge_status = norm(first(after, "merge_status", "mergeStatus"))
+    after_draft = bool(first(after, "draft", "work_in_progress", "workInProgress"))
+    _conclusion, cause, _reason = classify_gitlab(
+        "opened",
+        after_status,
+        detailed_merge,
+        merge_status,
+        after_draft,
+        pipeline_observed=True,
+    )
+    if cause == "pipeline":
+        return f"pipeline_{after_status}", 2, ""
+    if cause == "draft":
+        return "enable_not_confirmed", 3, "draft"
+    if cause in {"merge_gate", "human_gate", "not_open"}:
+        return "enable_not_confirmed", 3, "merge_gate_blocked"
+    if cause == "unknown":
+        return "enable_not_confirmed", 3, "merge_gate_unknown"
+    if cause == "pipeline_pending":
+        _gate_conclusion, gate, _gate_reason = classify_gitlab(
+            "opened",
+            "success",
+            detailed_merge,
+            merge_status,
+            False,
+            pipeline_observed=True,
+        )
+        if gate not in {"mergeable", "merge_gate_pending"}:
+            return "enable_not_confirmed", 3, "merge_gate_unknown"
+    return "delegated_auto_merge", 0, ""
 
 
 def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:

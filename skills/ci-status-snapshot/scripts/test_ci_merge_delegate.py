@@ -881,6 +881,132 @@ def test_enable_requires_postread_confirmation() -> None:
         assert payload["put_attempted"] is True and len(puts(calls)) == 1, (payload, calls)
 
 
+def test_enable_postread_checks_pipeline_and_gates_after_put() -> None:
+    # A failed/canceled/manual pipeline on re-read must triage (exit 2 + failed_jobs)
+    # even when auto_merge is reported true.
+    for status in ("failed", "canceled", "manual"):
+        after = mr_body(merge_when_pipeline_succeeds=True, head_pipeline=pipeline(status=status))
+        proc, calls, payload = enable(mr_body(), after=after)
+        assert proc.returncode == 2, (status, proc.stderr or proc.stdout)
+        assert payload["result"] == f"pipeline_{status}", (status, payload)
+        assert payload["failed_jobs"], (status, payload)
+        assert payload["put_attempted"] is True and len(puts(calls)) == 1, (status, calls)
+
+    # Draft, blocked gate, unknown gate, missing/mismatched pipeline on re-read
+    # must never report delegated_auto_merge.
+    for after, reason in [
+        (mr_body(merge_when_pipeline_succeeds=True, draft=True), "draft"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status="draft_status"), "draft"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status="conflict"), "merge_gate_blocked"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status="not_approved"), "merge_gate_blocked"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status="not_open"), "merge_gate_blocked"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status="brand_new_gate"), "merge_gate_unknown"),
+        (mr_body(merge_when_pipeline_succeeds=True, detailed_merge_status=""), "merge_gate_unknown"),
+        (mr_body(merge_when_pipeline_succeeds=True, head_pipeline=pipeline(status="weird_status")), "merge_gate_unknown"),
+        (mr_body(merge_when_pipeline_succeeds=True, head_pipeline=None), "no_pipeline_observed"),
+        (mr_body(merge_when_pipeline_succeeds=True, head_pipeline=pipeline(sha="b" * 40)), "pipeline_head_mismatch"),
+    ]:
+        proc, calls, payload = enable(mr_body(), after=after)
+        assert proc.returncode == 3, (after, proc.stderr or proc.stdout)
+        assert payload["result"] == "enable_not_confirmed" and payload["reason"] == reason, (after, payload)
+        assert len(puts(calls)) == 1, calls
+
+    # Case-insensitive SHA equality on re-read still confirms delegation
+    proc, calls, payload = enable(mr_body(), after=mr_body(merge_when_pipeline_succeeds=True, sha=HEAD.upper()))
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge", payload
+
+    # Merged re-read rejects mismatched pipeline SHA and iid-vs-id collision
+    for bad_pipe in [
+        pipeline(status="success", sha="b" * 40),
+        {"iid": 123, "sha": HEAD, "status": "success"},
+    ]:
+        after = mr_body(state="merged", merge_commit_sha="d" * 40, head_pipeline=bad_pipe)
+        proc, calls, payload = enable(mr_body(), after=after)
+        assert proc.returncode == 3 and payload["result"] == "merged_before_ci", (bad_pipe, payload)
+
+
+def test_delegate_draft_status_not_open_and_locked_state() -> None:
+    # draft_status and not_open are never delegated_auto_merge and refuse --enable
+    for gate, enable_reason in [("draft_status", "draft"), ("not_open", "merge_gate_blocked")]:
+        proc, _ = run_scenario({"mr": [ok(mr_body(detailed_merge_status=gate, merge_when_pipeline_succeeds=True))]})
+        assert proc.returncode == 0 and result_of(proc)["result"] == "waiting", (gate, proc.stdout)
+        proc, calls, payload = enable(mr_body(detailed_merge_status=gate))
+        assert proc.returncode == 3 and payload["result"] == "enable_refused" and payload["reason"] == enable_reason, (gate, payload)
+        assert calls == [MR_GET], calls
+
+    # Locked MR with stale head pipeline strips stale pipeline and never claims mergeable/delegated
+    proc, _ = run_scenario(
+        {
+            "mr": [
+                ok(
+                    mr_body(
+                        state="locked",
+                        detailed_merge_status="mergeable",
+                        merge_when_pipeline_succeeds=True,
+                        head_pipeline=pipeline(sha="b" * 40, status="success"),
+                    )
+                )
+            ]
+        },
+        "--allow-no-pipeline",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "waiting", payload
+    assert payload["pipeline_id"] is None and payload["pipeline_status"] == "unknown", payload
+
+
+def test_delegate_input_and_payload_hardening() -> None:
+    # Non-dict MR payload and silent glab failure emit non-empty last_error
+    for response, expected_substr in [
+        (ok([]), "expected a JSON object"),
+        (ok(None), "expected a JSON object"),
+        (fail("", code=7), "glab api exited 7"),
+    ]:
+        proc, _ = run_scenario({"mr": [response]})
+        payload = result_of(proc)
+        assert proc.returncode == 4 and payload["result"] == "api_error", (response, payload)
+        assert expected_substr in payload["last_error"], (response, payload)
+
+    # Non-object element inside jobs array returns failed_jobs_error instead of []
+    proc, _ = run_scenario(
+        {
+            "mr": [ok(mr_body(head_pipeline=pipeline(status="failed"), detailed_merge_status="ci_must_pass"))],
+            "jobs": [ok(["not-a-job"])],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and payload["result"] == "pipeline_failed", payload
+    assert "failed_jobs" not in payload and "expected a JSON list of objects" in payload["failed_jobs_error"], payload
+
+    # Malformed URLs, flag-like selectors/projects, and non-ASCII digits fail before calling glab
+    for selector, project in [
+        ("٣٩٦", "115"),
+        ("--web", "115"),
+        ("   ", "115"),
+        ("396", "--hostname"),
+        ("396", "   "),
+        ("https://-bad.example/group/proj/-/merge_requests/396", None),
+        ("https://gitlab.example.test/single/-/merge_requests/396", None),
+        ("https://gitlab.example.test/group/../evil/-/merge_requests/396", None),
+        ("https://gitlab.example.test/group/proj/-/merge_requests/٣٩٦", None),
+        ("ftp://gitlab.example.test/group/proj/-/merge_requests/396", None),
+    ]:
+        proc, calls = run_scenario({}, project=project, selector=selector)
+        assert proc.returncode != 0 and calls == [], (selector, project, proc.returncode, calls, proc.stderr)
+
+    # Percent-encoded group path in MR URL is not double-encoded
+    url = "https://gitlab.other.example/group%2Fsub/repo/-/merge_requests/396"
+    proc, calls = run_scenario(
+        {"mr": [ok(mr_body(merge_when_pipeline_succeeds=True))]},
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 0 and result_of(proc)["result"] == "delegated_auto_merge", proc.stdout
+    assert calls == [
+        ["api", "--hostname", "gitlab.other.example", "projects/group%2Fsub%2Frepo/merge_requests/396"]
+    ], calls
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
