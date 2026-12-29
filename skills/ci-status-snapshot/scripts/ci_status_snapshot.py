@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote, unquote, urlparse
 
 
 # Provider enums verified 2026-08 against docs.github.com/en/graphql/reference/enums
@@ -93,10 +95,8 @@ GL_GATE_WAIT = {
     "checking",
     "ci_must_pass",
     "ci_still_running",
-    "draft_status",
     "external_status_checks",  # old name of "status_checks_must_pass", up to 17.0
     "merge_time",
-    "not_open",  # merged/closed is decided from `state` before this is read
     "preparing",
     "security_policy_pipeline_check",  # the policy pipeline is still evaluating
     "status_checks_must_pass",
@@ -126,22 +126,110 @@ def git_value(args: list[str]) -> str:
     return out if code == 0 else ""
 
 
+def _normalize_host(value: str | None) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw if "://" in raw else f"//{raw}")
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").strip().lower()
+
+
+def _remote_hostname(remote: str) -> str:
+    raw = remote.strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            return (urlparse(raw).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    if ":" in raw and not raw.startswith(("/", ".")):
+        prefix = raw.split(":", 1)[0]
+        if "/" not in prefix and len(prefix) > 1:
+            return prefix.rsplit("@", 1)[-1].strip("[]").strip().lower()
+    return ""
+
+
+def parse_gitlab_mr_url(value: str) -> tuple[str, str, str] | None:
+    """Parse a GitLab MR URL into (hostname, project_path, mr_iid).
+
+    Returns None when value does not look like a URL or MR path. Raises
+    SystemExit when value looks like a URL or MR path but is malformed.
+    """
+    raw = value.strip()
+    if "://" not in raw and "/-/merge_requests/" not in raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid GitLab MR URL: {exc}") from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise SystemExit("GitLab MR URL must use http or https scheme")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or hostname.startswith("-") or any(ch.isspace() for ch in hostname):
+        raise SystemExit("GitLab MR URL must include a valid hostname")
+    match = re.search(r"/-/merge_requests/([0-9]+)(?:/|$)", parsed.path)
+    if not match:
+        raise SystemExit("GitLab MR URL must contain /-/merge_requests/<numeric-iid>")
+    raw_project = parsed.path[: match.start()].strip("/")
+    project_path = unquote(raw_project).strip("/")
+    segments = project_path.split("/")
+    if len(segments) < 2 or any(not seg or seg in {".", ".."} or any(ch.isspace() for ch in seg) for seg in segments):
+        raise SystemExit("GitLab MR URL must include a valid namespace/project path")
+    return hostname, project_path, match.group(1)
+
+
 def detect_provider(selector: str | None = None) -> str:
+    gitlab_hosts = {
+        h
+        for h in (
+            _normalize_host(os.environ.get("GITLAB_HOST")),
+            _normalize_host(os.environ.get("CI_SERVER_HOST")),
+        )
+        if h
+    }
+    gh_host = _normalize_host(os.environ.get("GH_HOST"))
+
     if selector:
-        lower_selector = selector.strip().lower()
-        if lower_selector.startswith(("http://", "https://")):
-            if "/-/merge_requests/" in lower_selector:
-                return "gitlab"
-            if "/pull/" in lower_selector:
-                return "github"
-    remote = git_value(["config", "--get", "remote.origin.url"]).lower()
-    if "github" in remote:
-        return "github"
-    if "gitlab" in remote:
+        raw_selector = selector.strip()
+        if raw_selector.lower().startswith(("http://", "https://")):
+            try:
+                parsed = urlparse(raw_selector)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if re.search(r"(?:/-)?/merge_requests/[0-9]+(?:/|$)", parsed.path):
+                    return "gitlab"
+                if re.match(r"^/[^/]+/[^/]+/pull/[0-9]+(?:/|$)", parsed.path):
+                    return "github"
+                url_host = (parsed.hostname or "").strip().lower()
+                if url_host:
+                    if url_host in gitlab_hosts and url_host != gh_host:
+                        return "gitlab"
+                    if gh_host and url_host == gh_host and url_host not in gitlab_hosts:
+                        return "github"
+                    if "github" in url_host and "gitlab" not in url_host:
+                        return "github"
+                    if "gitlab" in url_host and "github" not in url_host:
+                        return "gitlab"
+
+    remote_host = _remote_hostname(git_value(["config", "--get", "remote.origin.url"]))
+    if remote_host:
+        if remote_host in gitlab_hosts and remote_host != gh_host:
+            return "gitlab"
+        if gh_host and remote_host == gh_host and remote_host not in gitlab_hosts:
+            return "github"
+        if "github" in remote_host and "gitlab" not in remote_host:
+            return "github"
+        if "gitlab" in remote_host and "github" not in remote_host:
+            return "gitlab"
+
+    if gitlab_hosts:
         return "gitlab"
-    if (os.environ.get("GITLAB_HOST") or "").strip() or (os.environ.get("CI_SERVER_HOST") or "").strip():
-        return "gitlab"
-    if (os.environ.get("GH_HOST") or "").strip():
+    if gh_host:
         return "github"
     return "unknown"
 
@@ -173,15 +261,74 @@ def load_json_or_die(raw: str, source: str) -> Any:
         raise SystemExit(f"Could not parse JSON from {source}: {exc}") from exc
 
 
+def _parse_github_time(value: Any) -> datetime | None:
+    raw = value.strip() if isinstance(value, str) else ""
+    if not raw:
+        return None
+    if raw[-1:] in {"Z", "z"}:
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None or parsed.year <= 1:
+        return None
+    return parsed
+
+
+def _github_check_timestamp(item: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    started = _parse_github_time(item.get("startedAt"))
+    completed = _parse_github_time(item.get("completedAt"))
+    if started is None and completed is None:
+        return None
+    primary = started or completed
+    assert primary is not None
+    secondary = completed or datetime.min.replace(tzinfo=timezone.utc)
+    return primary, secondary
+
+
+def _dedupe_github_checks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse superseded CheckRun reruns when both entries carry timestamps.
+
+    Entries without timestamps are never collapsed so synthetic/minimal payloads
+    keep every reported check.
+    """
+    latest_by_key: dict[tuple[str, str], tuple[tuple[datetime, datetime], int]] = {}
+    item_keys: list[tuple[str, str] | None] = []
+    for idx, item in enumerate(items):
+        if norm(item.get("__typename")) == "statuscontext":
+            item_keys.append(None)
+            continue
+        check_name = norm(first(item, "name", "context"))
+        ts = _github_check_timestamp(item)
+        if not check_name or ts is None:
+            item_keys.append(None)
+            continue
+        key = (norm(item.get("workflowName")), check_name)
+        item_keys.append(key)
+        prev = latest_by_key.get(key)
+        if prev is None or ts >= prev[0]:
+            latest_by_key[key] = (ts, idx)
+    return [
+        item
+        for idx, item in enumerate(items)
+        if item_keys[idx] is None or latest_by_key[item_keys[idx]][1] == idx
+    ]
+
+
 def summarize_github_check(item: dict[str, Any]) -> dict[str, str]:
     name = first(item, "name", "context", "workflowName") or "unnamed-check"
     status = norm(first(item, "status", "state"))
     conclusion = norm(first(item, "conclusion"))
-    effective = conclusion or status
+    effective = status if status in PENDING_STATES else (conclusion or status)
     return {"name": str(name), "status": status, "conclusion": conclusion, "effective": effective}
 
 
 def github_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> dict[str, Any]:
+    if selector is not None:
+        selector = selector.strip()
+        if selector.startswith("-"):
+            raise SystemExit("selector must not start with '-'")
     fields = ",".join(
         [
             "number",
@@ -207,15 +354,23 @@ def github_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         raise SystemExit(err or "gh pr view failed")
 
     data = load_json_or_die(out, "gh pr view")
-    checks = [summarize_github_check(item) for item in data.get("statusCheckRollup") or [] if isinstance(item, dict)]
+    if not isinstance(data, dict):
+        raise SystemExit("Unexpected JSON payload from gh pr view: expected a JSON object")
+    raw_rollup = data.get("statusCheckRollup")
+    rollup_invalid = raw_rollup is not None and (
+        not isinstance(raw_rollup, list) or any(not isinstance(item, dict) for item in raw_rollup)
+    )
+    raw_checks = _dedupe_github_checks(raw_rollup) if isinstance(raw_rollup, list) and not rollup_invalid else []
+    checks = [summarize_github_check(item) for item in raw_checks]
     failed = [c for c in checks if c["effective"] in FAIL_STATES]
     # COMPLETED with no conclusion yet: GitHub is still writing the conclusion
     # back, so the run counts as pending and gets its own reason instead of
     # silently landing in the "not success, not pending" hole
     settling = [c for c in checks if c["status"] == "completed" and not c["conclusion"]]
-    pending = [c for c in checks if c["effective"] in PENDING_STATES or c["status"] in PENDING_STATES] + settling
+    non_settling_pending = [c for c in checks if c["effective"] in PENDING_STATES or c["status"] in PENDING_STATES]
+    pending = non_settling_pending + settling
     # skipped/neutral GitHub check conclusions are non-blocking, count as done
-    success = [c for c in checks if c["effective"] in SUCCESS_STATES or c["conclusion"] in {"success", "skipped", "neutral"}]
+    success = [c for c in checks if c["effective"] in SUCCESS_STATES or c["effective"] in {"skipped", "neutral"}]
 
     blockers: list[str] = []
     state = norm(data.get("state"))
@@ -232,8 +387,8 @@ def github_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         blockers.append("review required")
     if settling:
         blockers.append(f"{len(settling)} check(s) completed without a conclusion")
-    if pending:
-        blockers.append(f"{len(pending)} pending check(s)")
+    if non_settling_pending:
+        blockers.append(f"{len(non_settling_pending)} pending check(s)")
     if merge_state == "unknown":
         blockers.append("merge state still computing")
     elif merge_state in GH_MERGE_WAIT:
@@ -245,8 +400,15 @@ def github_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         conclusion, reason = "DONE", "PR is merged"
     elif state == "closed":
         conclusion, reason = "DONE", "PR is closed"
+    elif state != "open":
+        conclusion = "WAIT"
+        reason = f"unrecognized PR state: {state}" if state else "PR state is unknown"
+        blockers.insert(0, reason)
     elif failed or review == "changes_requested" or merge_state in GH_MERGE_ACTION:
         conclusion, reason = "ACTION", blockers[0]
+    elif rollup_invalid:
+        conclusion, reason = "WAIT", "unrecognized statusCheckRollup payload"
+        blockers.insert(0, reason)
     elif pending or data.get("isDraft") or review == "review_required" or merge_state in GH_MERGE_WAIT:
         conclusion, reason = "WAIT", blockers[0] if blockers else "remote gate is still pending"
     elif merge_state not in GH_MERGE_OK:
@@ -267,6 +429,9 @@ def github_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         blockers.append("no checks reported")
     else:
         conclusion, reason = "WAIT", "no actionable failure in one-shot snapshot"
+
+    if conclusion == "DONE":
+        blockers = []
 
     return {
         "provider": "github",
@@ -333,16 +498,20 @@ def classify_gitlab(
         return "DONE", "merged", "MR is merged"
     if state == "closed":
         return "DONE", "closed", "MR is closed"
+    if state not in {"opened", "open"}:
+        return "WAIT", "not_open", f"MR state is {state or 'unknown'}"
     if actionable_pipeline:
         return "ACTION", "pipeline", f"pipeline {pipeline_status}"
     if detailed_merge in GL_GATE_ACTION or merge_status in GL_LEGACY_MERGE_ACTION:
         return "ACTION", "merge_gate", f"merge state: {detailed_merge or merge_status}"
-    if draft:
+    if draft or detailed_merge == "draft_status":
         # a draft never merges, whatever the gate says: GitLab can still report
         # mergeable from a stale mergeability recompute (right after a title
         # change, say), so draft outranks every DONE path — but not a red
         # pipeline, which stays actionable on a draft like anywhere else
-        return "WAIT", "draft", "draft"
+        return "WAIT", "draft", "draft" if draft else "merge gate: draft_status"
+    if detailed_merge == "not_open":
+        return "WAIT", "not_open", "merge gate: not_open"
     if detailed_merge in GL_GATE_HUMAN:
         # above the unknown-status fallback: an approval/discussion gate is
         # pipeline-independent evidence, and hiding it behind "we cannot read the
@@ -388,8 +557,18 @@ def classify_gitlab(
 
 
 def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> dict[str, Any]:
+    if selector is not None:
+        selector = selector.strip()
+        if selector.startswith("-"):
+            raise SystemExit("selector must not start with '-'")
+    mr_url = parse_gitlab_mr_url(selector) if selector else None
     numeric_iid = bool(selector) and selector.isascii() and selector.isdecimal()
-    if numeric_iid:
+    if mr_url is not None:
+        hostname, project_path, mr_iid = mr_url
+        api_path = f"projects/{quote(project_path, safe='')}/merge_requests/{mr_iid}"
+        cmd = ["glab", "api", "--hostname", hostname, api_path]
+        source = f"glab api --hostname {hostname} {api_path}"
+    elif numeric_iid:
         cmd = ["glab", "api", f"projects/:fullpath/merge_requests/{selector}"]
         source = f"glab api projects/:fullpath/merge_requests/{selector}"
     else:
@@ -403,6 +582,8 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         raise SystemExit(err or f"{source} failed")
 
     data = load_json_or_die(out, source)
+    if not isinstance(data, dict):
+        raise SystemExit(f"Unexpected JSON payload from {source}: expected a JSON object")
     pipeline = first(data, "head_pipeline", "headPipeline", "pipeline") or {}
     if not isinstance(pipeline, dict):
         pipeline = {}

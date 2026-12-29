@@ -673,6 +673,105 @@ def test_take_snapshot_auto_provider_passes_selector_with_fallback() -> None:
     assert seen_selectors == ["https://github.com/o/r/pull/1", "<no-arg>"]
 
 
+def test_ci_must_pass_is_transient_and_sha_case_is_normalized() -> None:
+    def gated(state: str, conclusion: str = "WAIT", head: str = "a" * 40) -> dict[str, object]:
+        return with_(snapshot(conclusion, 1 if conclusion == "WAIT" else 0), merge_state=state, head_sha=head)
+
+    # ci_must_pass churn and uppercase/lowercase SHA casing stay silent
+    states = iter([
+        gated("mergeable", head="a" * 40),
+        gated("ci_must_pass", head="A" * 40),
+        gated("ci_still_running", head="a" * 40),
+        gated("mergeable", "DONE", head="A" * 40),
+    ])
+    event, exit_code = watch(
+        lambda: next(states),
+        0,
+        3,
+        0,
+        sleep_fn=lambda _: None,
+        expected_head="a" * 40,
+    )
+    assert exit_code == 0 and "initial" not in event
+    assert event["current"]["conclusion"] == "DONE"
+
+    # Uppercase head on first read matches lowercase expected_head without false head_changed
+    states2 = iter([gated("mergeable", head="A" * 40), gated("mergeable", "DONE", head="a" * 40)])
+    event2, exit_code2 = watch(
+        lambda: next(states2),
+        0,
+        3,
+        0,
+        sleep_fn=lambda _: None,
+        expected_head="a" * 40,
+    )
+    assert exit_code2 == 0 and "initial" not in event2
+    assert event2["current"]["conclusion"] == "DONE"
+
+
+def test_await_head_grace_obeyed_across_transient_errors() -> None:
+    old_sha = "1" * 40
+    new_sha = "2" * 40
+    calls = 0
+
+    def stale_then_errors() -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return with_(snapshot("WAIT", 1), head_sha=old_sha)
+        raise RuntimeError("transient API blip")
+
+    sleeps: list[float] = []
+    clock = iter([0.0, 20.0, 30.0])
+    event, exit_code = watch(
+        stale_then_errors,
+        25.0,
+        5,
+        120.0,
+        sleep_fn=sleeps.append,
+        monotonic_fn=lambda: next(clock),
+        await_head=new_sha,
+        await_head_seconds=30.0,
+    )
+    assert exit_code == 0, event
+    assert sleeps == [10.0], sleeps
+    assert event["event"] == "change" and event["reason"] == "head_not_observed", event
+    assert event["current"]["head_sha"] == old_sha
+
+    # Grace expiry with zero successful snapshots emits error (exit 2)
+    sleeps2: list[float] = []
+    clock2 = iter([0.0, 20.0, 30.0])
+    event2, exit_code2 = watch(
+        lambda: (_ for _ in ()).throw(RuntimeError("api down")),
+        25.0,
+        5,
+        120.0,
+        sleep_fn=sleeps2.append,
+        monotonic_fn=lambda: next(clock2),
+        await_head=new_sha,
+        await_head_seconds=30.0,
+    )
+    assert exit_code2 == 2 and sleeps2 == [10.0], (exit_code2, sleeps2, event2)
+    assert event2["event"] == "error" and event2["last_snapshot"] is None, event2
+
+
+def test_cli_rejects_empty_or_dash_selector() -> None:
+    import io
+    from contextlib import redirect_stderr
+    from unittest.mock import patch
+
+    import ci_state_watch
+
+    for bad in ("", "   ", "--web", "-R", " --flag"):
+        err = io.StringIO()
+        try:
+            with patch("sys.argv", ["ci_state_watch.py", f"--selector={bad}"]), redirect_stderr(err):
+                ci_state_watch.main()
+            raise AssertionError(f"expected SystemExit for selector {bad!r}")
+        except SystemExit as exc:
+            assert exc.code != 0, (bad, exc.code)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

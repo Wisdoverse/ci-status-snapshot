@@ -114,7 +114,7 @@ def test_gitlab_numeric_iid_uses_single_api_call() -> None:
 
 def test_gitlab_non_numeric_selectors_keep_mr_view() -> None:
     payload = json.dumps({"iid": 396, "state": "opened", "detailed_merge_status": "mergeable"})
-    for selector in [None, "", "feature/foo", "https://gitlab.example.test/group/project/-/merge_requests/396", "٣٩٦"]:
+    for selector in [None, "", "feature/foo", "٣٩٦"]:
         calls, _, error = capture_gitlab(selector, (0, payload, ""))
         assert error is None, (selector, error)
         expected = ["glab", "mr", "view"]
@@ -122,6 +122,47 @@ def test_gitlab_non_numeric_selectors_keep_mr_view() -> None:
             expected.append(selector)
         expected.extend(["--output", "json"])
         assert calls == [(expected, 25)], (selector, calls)
+
+
+def test_gitlab_url_selector_uses_glab_api_with_hostname() -> None:
+    payload = json.dumps(
+        {
+            "iid": 396,
+            "state": "opened",
+            "draft": False,
+            "auto_merge": True,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 9, "status": "success"},
+        }
+    )
+    for url, expected_cmd in [
+        (
+            "https://gitlab.example.test/group/project/-/merge_requests/396",
+            ["glab", "api", "--hostname", "gitlab.example.test", "projects/group%2Fproject/merge_requests/396"],
+        ),
+        (
+            "https://gitlab.example.test/group%2Fsub/project/-/merge_requests/396/diffs?view=inline#note_1",
+            ["glab", "api", "--hostname", "gitlab.example.test", "projects/group%2Fsub%2Fproject/merge_requests/396"],
+        ),
+    ]:
+        calls, snapshot, error = capture_gitlab(url, (0, payload, ""))
+        assert error is None and snapshot is not None, (url, error)
+        assert calls == [(expected_cmd, 25)], (url, calls)
+        assert snapshot["conclusion"] == "DONE" and snapshot["auto_merge"] is True, snapshot
+
+    # Malformed URLs fail closed before invoking glab
+    for bad_url in [
+        "ftp://gitlab.example.test/group/project/-/merge_requests/396",
+        "https://-bad.example/group/project/-/merge_requests/396",
+        "https://gitlab.example.test/single/-/merge_requests/396",
+        "https://gitlab.example.test/group/../other/-/merge_requests/396",
+        "https://gitlab.example.test/group/%2e%2e/other/-/merge_requests/396",
+        "https://gitlab.example.test/group/project/-/merge_requests/٣٩٦",
+        "https://gitlab.example.test/group/project/-/merge_requests/abc",
+        "https://gitlab.example.test/group/project/issues/396",
+    ]:
+        calls, snapshot, error = capture_gitlab(bad_url, (0, payload, ""))
+        assert snapshot is None and error is not None and calls == [], (bad_url, calls, error)
 
 
 def test_gitlab_snapshot_errors_name_the_single_api_call() -> None:
@@ -599,6 +640,202 @@ def test_gitlab_auto_merge_read_from_every_field_name() -> None:
         stub({"iid": 3, "state": "opened", "detailed_merge_status": "ci_still_running",
               "head_pipeline": {"id": 9, "status": "running"}, **fields})
         assert css.gitlab_snapshot("3")["auto_merge"] is expected, fields
+
+
+def test_selector_flag_injection_and_non_object_payloads_rejected() -> None:
+    original_run = css.run
+    try:
+        css.run = lambda cmd, timeout=25: (_ for _ in ()).throw(AssertionError(f"should not invoke {cmd}"))
+        for fn in (css.github_snapshot, css.gitlab_snapshot):
+            for bad in ("--web", "-R", " --flag"):
+                try:
+                    fn(bad)
+                    raise AssertionError(f"expected SystemExit for {bad!r}")
+                except SystemExit as exc:
+                    assert "must not start with '-'" in str(exc), (bad, exc)
+
+        for raw in ("null", "[]", '"str"', "123"):
+            css.run = lambda cmd, timeout=25, body=raw: (0, body, "")
+            for fn in (css.github_snapshot, css.gitlab_snapshot):
+                try:
+                    fn("1")
+                    raise AssertionError(f"expected SystemExit for payload {raw}")
+                except SystemExit as exc:
+                    assert "expected a JSON object" in str(exc), (raw, exc)
+    finally:
+        css.run = original_run
+
+
+def test_detect_provider_hostname_and_path_boundaries() -> None:
+    import os
+    from unittest.mock import patch
+
+    # Repo path containing "github" or "gitlab" on an internal host must not misdetect
+    for remote in [
+        "git@code.internal:gitlab-tools/service.git",
+        "git@code.internal:github-mirror/service.git",
+        "https://code.internal/gitlab-tools/service.git",
+        "https://code.internal/github-mirror/service.git",
+    ]:
+        with patch.dict(os.environ, {}, clear=True), patch.object(css, "git_value", return_value=remote):
+            assert css.detect_provider("42") == "unknown", remote
+
+    # Query/fragment substrings must not fool URL path matching
+    with patch.dict(os.environ, {}, clear=True), patch.object(css, "git_value", return_value="git@code.internal:team/repo.git"):
+        assert css.detect_provider("https://code.internal/team/repo/issues/1?next=/pull/9") == "unknown"
+        assert css.detect_provider("https://code.internal/team/repo/issues/1#/-/merge_requests/9") == "unknown"
+        assert css.detect_provider("https://code.internal/team/repo/merge_requests/42") == "gitlab"
+        assert css.detect_provider("https://github.com/org/repo/issues/1") == "github"
+        assert css.detect_provider("https://gitlab.example.test/org/repo/issues/1") == "gitlab"
+
+    # Configured env host matches remote host cleanly even when both env vars exist
+    with patch.dict(os.environ, {"GITLAB_HOST": "https://git.internal:8443", "GH_HOST": "ghe.internal"}, clear=True):
+        with patch.object(css, "git_value", return_value="git@ghe.internal:org/repo.git"):
+            assert css.detect_provider("12") == "github"
+        with patch.object(css, "git_value", return_value="ssh://git@git.internal:2222/team/repo.git"):
+            assert css.detect_provider("12") == "gitlab"
+
+
+def test_gitlab_non_open_states_and_draft_status_causes() -> None:
+    # Non-open states (locked, unknown, empty) fail closed to WAIT / not_open
+    for state in ("locked", "reopened", ""):
+        snap = gl(pipeline="success", gate="mergeable", state=state)
+        assert snap["conclusion"] == "WAIT", (state, snap)
+        assert css.classify_gitlab(state, "success", "mergeable", "", False, pipeline_observed=True)[1] == "not_open"
+
+    # draft_status and not_open carry their own causes rather than merge_gate_pending
+    assert css.classify_gitlab("opened", "success", "draft_status", "", False, pipeline_observed=True) == (
+        "WAIT",
+        "draft",
+        "merge gate: draft_status",
+    )
+    assert css.classify_gitlab("opened", "success", "not_open", "", False, pipeline_observed=True) == (
+        "WAIT",
+        "not_open",
+        "merge gate: not_open",
+    )
+
+
+def test_github_hardening_reruns_rollup_buckets_state_and_blockers() -> None:
+    # Non-list statusCheckRollup fails closed even with CLEAN and --allow-no-pipeline
+    for bad_rollup in ({"broken": True}, "not-a-list", 42, ["not-a-dict"]):
+        for flag in (False, True):
+            stub(
+                {
+                    "number": 1,
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "reviewDecision": "",
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": bad_rollup,
+                }
+            )
+            snap = css.github_snapshot("1", allow_no_pipeline=flag)
+            assert snap["conclusion"] == "WAIT" and "statusCheckRollup" in snap["reason"], (bad_rollup, flag, snap)
+
+    # CheckRun rerun deduplication keeps latest by timestamp per (workflowName, name)
+    rerun_green = gh(
+        checks=[
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test (3.11)",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-09-24T10:00:00Z",
+                "completedAt": "2026-09-24T10:01:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test (3.11)",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-09-24T10:04:00Z",
+                "completedAt": "2026-09-24T10:05:00Z",
+            },
+        ],
+        merge_state="CLEAN",
+    )
+    assert rerun_green["conclusion"] == "DONE" and rerun_green["ci"] == {"total": 1, "failed": 0, "pending": 0, "success": 1}, rerun_green
+
+    # Active rerun with empty/zero completedAt supersedes older failed run
+    rerun_active = gh(
+        checks=[
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test (3.11)",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-09-24T10:00:00Z",
+                "completedAt": "2026-09-24T10:01:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test (3.11)",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+                "startedAt": "2026-09-24T10:04:00Z",
+                "completedAt": "0001-01-01T00:00:00Z",
+            },
+        ],
+        merge_state="CLEAN",
+    )
+    assert rerun_active["conclusion"] == "WAIT" and rerun_active["ci"] == {"total": 1, "failed": 0, "pending": 1, "success": 0}, rerun_active
+
+    # Different workflowName with same check name is not collapsed
+    distinct_workflows = gh(
+        checks=[
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "lint",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-09-24T10:00:00Z",
+                "completedAt": "2026-09-24T10:01:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "Docs",
+                "name": "lint",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-09-24T10:04:00Z",
+                "completedAt": "2026-09-24T10:05:00Z",
+            },
+        ],
+        merge_state="CLEAN",
+    )
+    assert distinct_workflows["conclusion"] == "ACTION" and distinct_workflows["ci"]["total"] == 2, distinct_workflows
+
+    # Pending status with stale conclusion stays in a single bucket (pending only)
+    for stale_conclusion in ("FAILURE", "SUCCESS"):
+        snap = gh(checks=[check(status="IN_PROGRESS", conclusion=stale_conclusion)], merge_state="CLEAN")
+        assert snap["conclusion"] == "WAIT", (stale_conclusion, snap)
+        assert snap["ci"] == {"total": 1, "failed": 0, "pending": 1, "success": 0}, (stale_conclusion, snap)
+
+    # Settling check does not emit a duplicate pending blocker
+    settling_only = gh(checks=[check(status="COMPLETED", conclusion=None)], merge_state="CLEAN")
+    assert settling_only["blockers"] == ["1 check(s) completed without a conclusion"], settling_only
+    mixed_pending = gh(
+        checks=[check(status="COMPLETED", conclusion=None, name="a"), check(status="IN_PROGRESS", conclusion="", name="b")],
+        merge_state="CLEAN",
+    )
+    assert mixed_pending["blockers"] == [
+        "1 check(s) completed without a conclusion",
+        "1 pending check(s)",
+    ], mixed_pending
+
+    # Non-open PR state fails closed; terminal DONE clears blockers
+    for bad_state in ("", "LOCKED"):
+        snap = gh(checks=[check()], merge_state="CLEAN", state=bad_state)
+        assert snap["conclusion"] == "WAIT", (bad_state, snap)
+    for terminal in ("MERGED", "CLOSED"):
+        snap = gh(checks=[check(conclusion="FAILURE")], merge_state="DIRTY", state=terminal, draft=True)
+        assert snap["conclusion"] == "DONE" and snap["blockers"] == [], (terminal, snap)
 
 
 if __name__ == "__main__":
