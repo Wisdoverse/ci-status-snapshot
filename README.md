@@ -22,7 +22,7 @@ Missing CI is `WAIT` on both providers: right after a push GitLab can report `me
 
 ## Install
 
-The repository is its own plugin marketplace, so both hosts install it in two commands.
+Install the plugin from this repository in Claude Code, Codex, or Antigravity.
 
 ### Claude Code
 
@@ -54,12 +54,21 @@ codex plugin add ci-status-snapshot@ci-status-snapshot
 
 Do not remove the marketplace for other installation errors; inspect the reported error first.
 
+### Antigravity
+
+```bash
+agy plugin install https://github.com/Wisdoverse/ci-status-snapshot
+```
+
+Without the `agy` CLI, clone or symlink this repository to `~/.gemini/config/plugins/ci-status-snapshot` for all workspaces, or `.agents/plugins/ci-status-snapshot` inside one project.
+
 ### Uninstall
 
 | Host | Command |
 | --- | --- |
 | Claude Code | `/plugin uninstall ci-status-snapshot@ci-status-snapshot` |
 | Codex | `codex plugin remove ci-status-snapshot@ci-status-snapshot` |
+| Antigravity | `agy plugin uninstall ci-status-snapshot` |
 
 ### Manual copy (fallback)
 
@@ -70,6 +79,8 @@ Without the plugin system, copy or symlink the skill directory into the host's s
 ln -s "$PWD/skills/ci-status-snapshot" ~/.codex/skills/ci-status-snapshot
 # Claude Code
 ln -s "$PWD/skills/ci-status-snapshot" ~/.claude/skills/ci-status-snapshot
+# Antigravity
+ln -s "$PWD/skills/ci-status-snapshot" ~/.gemini/config/skills/ci-status-snapshot
 ```
 
 Do not keep a manual copy and the plugin install side by side — the skill would register twice.
@@ -130,6 +141,7 @@ No test framework required; each file runs standalone and is also collectible by
 python3 skills/ci-status-snapshot/scripts/test_ci_status_snapshot.py
 python3 skills/ci-status-snapshot/scripts/test_ci_state_watch.py
 python3 skills/ci-status-snapshot/scripts/test_ci_merge_delegate.py
+python3 skills/ci-status-snapshot/scripts/test_plugin_manifests.py
 
 python3 -m pytest skills/ci-status-snapshot/scripts -q
 ```

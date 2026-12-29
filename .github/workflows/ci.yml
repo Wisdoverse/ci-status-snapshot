@@ -24,3 +24,4 @@ jobs:
       - run: python3 skills/ci-status-snapshot/scripts/test_ci_status_snapshot.py
       - run: python3 skills/ci-status-snapshot/scripts/test_ci_state_watch.py
       - run: python3 skills/ci-status-snapshot/scripts/test_ci_merge_delegate.py
+      - run: python3 skills/ci-status-snapshot/scripts/test_plugin_manifests.py

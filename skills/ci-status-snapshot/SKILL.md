@@ -5,7 +5,7 @@ description: Inspect GitHub Checks and GitLab CI, wait silently for PR or MR rev
 
 # CI status snapshot
 
-Run commands in the target checkout. Set `SKILL_DIR` to the directory containing this file.
+Run each command from the target checkout and set `SKILL_DIR` to the directory containing this file in that same shell call, or inline the path, since shell state may not persist across tool calls. In two-phase plan and execute runtimes such as Antigravity, run read-only snapshots directly during planning and hand writes or active watcher workflows to execution.
 
 ## Choose the task
 
