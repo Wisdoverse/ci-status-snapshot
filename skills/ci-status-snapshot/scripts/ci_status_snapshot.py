@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -125,12 +126,23 @@ def git_value(args: list[str]) -> str:
     return out if code == 0 else ""
 
 
-def detect_provider() -> str:
+def detect_provider(selector: str | None = None) -> str:
+    if selector:
+        lower_selector = selector.strip().lower()
+        if lower_selector.startswith(("http://", "https://")):
+            if "/-/merge_requests/" in lower_selector:
+                return "gitlab"
+            if "/pull/" in lower_selector:
+                return "github"
     remote = git_value(["config", "--get", "remote.origin.url"]).lower()
     if "github" in remote:
         return "github"
     if "gitlab" in remote:
         return "gitlab"
+    if (os.environ.get("GITLAB_HOST") or "").strip() or (os.environ.get("CI_SERVER_HOST") or "").strip():
+        return "gitlab"
+    if (os.environ.get("GH_HOST") or "").strip():
+        return "github"
     return "unknown"
 
 
@@ -287,6 +299,7 @@ def classify_gitlab(
     *,
     pipeline_observed: bool,
     allow_no_pipeline: bool = False,
+    pipeline_head_mismatch: bool = False,
 ) -> tuple[str, str, str]:
     """The one GitLab MR decision, shared with ci_merge_delegate.py.
 
@@ -300,6 +313,9 @@ def classify_gitlab(
     an identified pipeline with an empty or unrecognized status is observed CI
     that cannot be read, not absent CI. `allow_no_pipeline` is the caller's
     explicit statement that this project runs no pipeline for the MR.
+    `pipeline_head_mismatch` means the observed head pipeline belongs to an
+    older commit (`head_pipeline.sha != mr.sha`), so its status cannot judge the
+    current MR head.
     """
     if not pipeline_observed:
         # a status without a pipeline id is not an observed pipeline
@@ -308,7 +324,7 @@ def classify_gitlab(
     # filtering) only blocks when the merge gate actually requires a pipeline
     # ("ci_must_pass") or on legacy servers with no detailed_merge_status at all
     # ("", fail-safe); a skipped pipeline on an otherwise mergeable MR is normal.
-    actionable_pipeline = (
+    actionable_pipeline = not pipeline_head_mismatch and (
         pipeline_status in FAIL_STATES
         or pipeline_status == "manual"
         or (pipeline_status == "skipped" and detailed_merge in {"", "ci_must_pass"})
@@ -332,6 +348,8 @@ def classify_gitlab(
         # pipeline-independent evidence, and hiding it behind "we cannot read the
         # pipeline" would lose a real blocker
         return "WAIT", "human_gate", f"merge gate: {detailed_merge}"
+    if pipeline_head_mismatch:
+        return "WAIT", "pipeline_head_mismatch", "head pipeline does not match MR head"
     if not pipeline_observed and not allow_no_pipeline:
         # right after a push or retarget GitLab can report mergeable before it
         # has created the pipeline, and DONE there would report (or merge) ahead
@@ -394,6 +412,11 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
     detailed_merge = norm(first(data, "detailed_merge_status", "detailedMergeStatus"))
     merge_status = norm(first(data, "merge_status", "mergeStatus"))
     draft = bool(first(data, "draft", "work_in_progress", "workInProgress"))
+    pipeline_id = first(pipeline, "id", "iid")
+    pipeline_observed = pipeline_id is not None
+    head_sha = norm(data.get("sha"))
+    pipeline_sha = norm(first(pipeline, "sha"))
+    mismatch = pipeline_observed and bool(head_sha) and bool(pipeline_sha) and pipeline_sha != head_sha
 
     conclusion, cause, reason = classify_gitlab(
         state,
@@ -401,8 +424,9 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         detailed_merge,
         merge_status,
         draft,
-        pipeline_observed=first(pipeline, "id", "iid") is not None,
+        pipeline_observed=pipeline_observed,
         allow_no_pipeline=allow_no_pipeline,
+        pipeline_head_mismatch=mismatch,
     )
 
     # evidence list for the human-readable report; the decision above owns the
@@ -412,6 +436,8 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
     blockers: list[str] = []
     if cause in {"pipeline", "pipeline_pending"}:
         blockers.append(f"pipeline {pipeline_status}")
+    elif cause == "pipeline_head_mismatch":
+        blockers.append("head pipeline does not match MR head")
     elif cause == "no_pipeline_observed":
         blockers.append("no pipeline observed")
     if conclusion != "DONE":
@@ -424,6 +450,16 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
             blockers.append(f"merge gate: {detailed_merge}")
         if draft:
             blockers.append("draft")
+
+    ci = (
+        {"pipeline_id": None, "status": "head_mismatch", "url": None}
+        if mismatch
+        else {
+            "pipeline_id": pipeline_id,
+            "status": pipeline_status or "unknown",
+            "url": first(pipeline, "web_url", "webUrl"),
+        }
+    )
 
     return {
         "provider": "gitlab",
@@ -439,11 +475,7 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
         "merge_state": detailed_merge or merge_status,
         "draft": draft,
         "auto_merge": gitlab_auto_merge_enabled(data),
-        "ci": {
-            "pipeline_id": first(pipeline, "id", "iid"),
-            "status": pipeline_status or "unknown",
-            "url": first(pipeline, "web_url", "webUrl"),
-        },
+        "ci": ci,
         "blockers": blockers,
     }
 
@@ -489,7 +521,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    provider = args.provider if args.provider != "auto" else detect_provider()
+    provider = args.provider if args.provider != "auto" else detect_provider(args.selector)
     if provider == "unknown":
         raise SystemExit("Could not detect provider from git remote; pass --provider github or --provider gitlab")
 
