@@ -19,7 +19,13 @@ from ci_status_snapshot import FAIL_STATES, SUCCESS_STATES, detect_provider, git
 def take_snapshot(provider: str, selector: str, allow_no_pipeline: bool = False) -> dict[str, Any]:
     # called on every poll with the CLI's setting: the opt-out is never
     # inferred from, or frozen at, the first snapshot
-    resolved = detect_provider() if provider == "auto" else provider
+    if provider == "auto":
+        try:
+            resolved = detect_provider(selector)
+        except TypeError:
+            resolved = detect_provider()
+    else:
+        resolved = provider
     if resolved == "unknown":
         raise RuntimeError("Could not detect provider; pass --provider github or --provider gitlab")
     snapshot_fn = github_snapshot if resolved == "github" else gitlab_snapshot
@@ -109,7 +115,11 @@ def watch(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     expected_head: str | None = None,
+    await_head: str | None = None,
+    await_head_seconds: float = 30.0,
 ) -> tuple[dict[str, Any], int]:
+    if expected_head is not None and await_head is not None:
+        raise ValueError("expected_head and await_head are mutually exclusive")
     started = monotonic_fn()
     baseline: str | None = None
     solid_merge_state: Any = None
@@ -123,37 +133,41 @@ def watch(
     last_snapshot: dict[str, Any] | None = None
 
     while True:
+        stale_snapshot: dict[str, Any] | None = None
         try:
             current = dict(snapshot_fn())
             current["snapshot_time_utc"] = datetime.now(timezone.utc).isoformat()
-            if expected_head is not None and not current.get("head_sha"):
+            if (expected_head is not None or await_head is not None) and not current.get("head_sha"):
                 raise RuntimeError("snapshot has no head SHA to verify the watcher handoff")
             last_snapshot = current
-            if not is_transient_merge_state(current.get("merge_state")):
-                solid_merge_state = current.get("merge_state")
-            current_fingerprint = fingerprint(current, solid_merge_state)
-            observed_auto_merge = current.get("auto_merge")
-            auto_merge_cancelled = auto_merge_on is True and observed_auto_merge is not None and not observed_auto_merge
-            if observed_auto_merge is not None:
-                auto_merge_on = bool(observed_auto_merge)
             errors = 0
             last_error = ""
-            if baseline is None:
-                # WAIT can remain WAIT while a push replaces the reviewed head
-                # between the caller's snapshot and our first read. Do not
-                # silently adopt that new head as the baseline.
-                if expected_head is not None and current["head_sha"] != expected_head:
-                    return {"event": "change", "initial": True, "reason": "head_changed",
-                            "expected_head": expected_head, "current": current}, 0
-                # Guard against the snapshot->arm race: if state already left
-                # WAIT before the watcher started, report it now instead of
-                # silently baselining a terminal state and burning the full
-                # timeout (or hanging forever with --timeout-seconds 0).
-                if current.get("conclusion") != "WAIT":
-                    return {"event": "change", "initial": True, "current": current}, 0
-                baseline = current_fingerprint
-            elif current_fingerprint != baseline or auto_merge_cancelled:
-                return {"event": "change", "current": current}, 0
+            if baseline is None and await_head is not None and str(current["head_sha"]).lower() != await_head.lower():
+                stale_snapshot = current
+            else:
+                if not is_transient_merge_state(current.get("merge_state")):
+                    solid_merge_state = current.get("merge_state")
+                current_fingerprint = fingerprint(current, solid_merge_state)
+                observed_auto_merge = current.get("auto_merge")
+                auto_merge_cancelled = auto_merge_on is True and observed_auto_merge is not None and not observed_auto_merge
+                if observed_auto_merge is not None:
+                    auto_merge_on = bool(observed_auto_merge)
+                if baseline is None:
+                    # WAIT can remain WAIT while a push replaces the reviewed head
+                    # between the caller's snapshot and our first read. Do not
+                    # silently adopt that new head as the baseline.
+                    if expected_head is not None and current["head_sha"] != expected_head:
+                        return {"event": "change", "initial": True, "reason": "head_changed",
+                                "expected_head": expected_head, "current": current}, 0
+                    # Guard against the snapshot->arm race: if state already left
+                    # WAIT before the watcher started, report it now instead of
+                    # silently baselining a terminal state and burning the full
+                    # timeout (or hanging forever with --timeout-seconds 0).
+                    if current.get("conclusion") != "WAIT":
+                        return {"event": "change", "initial": True, "current": current}, 0
+                    baseline = current_fingerprint
+                elif current_fingerprint != baseline or auto_merge_cancelled:
+                    return {"event": "change", "current": current}, 0
         # broad on purpose: the notify contract is exactly one JSON event, so
         # any per-poll failure (OSError from subprocess, TypeError on odd CLI
         # JSON, SystemExit from the snapshot helpers) must be counted and
@@ -167,6 +181,16 @@ def watch(
                         "error": last_error, "last_snapshot": last_snapshot}, 2
 
         elapsed = monotonic_fn() - started
+        if stale_snapshot is not None:
+            grace = min(await_head_seconds, timeout_seconds) if timeout_seconds > 0 else await_head_seconds
+            if elapsed >= grace:
+                if timeout_seconds > 0 and elapsed >= timeout_seconds:
+                    return {"event": "timeout", "elapsed_seconds": round(elapsed, 3), "total_errors": total_errors,
+                            "last_error": last_error, "last_snapshot": last_snapshot}, 3
+                return {"event": "change", "initial": True, "reason": "head_not_observed",
+                        "await_head": await_head, "current": stale_snapshot}, 0
+            sleep_fn(min(interval_seconds, grace - elapsed))
+            continue
         if timeout_seconds > 0:
             if elapsed >= timeout_seconds:
                 return {"event": "timeout", "elapsed_seconds": round(elapsed, 3), "total_errors": total_errors,
@@ -176,6 +200,13 @@ def watch(
             sleep_fn(interval_seconds)
 
 
+def _validate_sha(value: str, label: str, parser: argparse.ArgumentParser) -> str:
+    normalized = value.lower()
+    if len(normalized) not in {40, 64} or any(c not in "0123456789abcdef" for c in normalized):
+        parser.error(f"{label} must be a full 40- or 64-character hexadecimal SHA")
+    return normalized
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Watch CI outside model turns and emit one state event.")
     parser.add_argument("--provider", choices=["auto", "github", "gitlab"], default="auto")
@@ -183,7 +214,18 @@ def main() -> int:
     # branch" on every poll, so any checkout during the watcher's (up to 2h)
     # life silently retargets the watch at a different PR/MR
     parser.add_argument("--selector", required=True, help="PR/MR number, URL, or branch selector")
-    parser.add_argument("--expected-head", help="Full head SHA from the caller's snapshot; detects a push before the first read")
+    head_group = parser.add_mutually_exclusive_group()
+    head_group.add_argument("--expected-head", help="Full head SHA from the caller's snapshot; detects a push before the first read")
+    head_group.add_argument(
+        "--await-head",
+        help="Full head SHA just pushed; wait up to --await-head-seconds for it to appear before baselining",
+    )
+    parser.add_argument(
+        "--await-head-seconds",
+        type=float,
+        default=30.0,
+        help="Grace window in seconds for --await-head to propagate",
+    )
     parser.add_argument("--interval-seconds", type=float, default=30.0)
     parser.add_argument("--error-threshold", type=int, default=3)
     parser.add_argument("--timeout-seconds", type=float, default=7200.0, help="backstop against orphan processes; 0 waits indefinitely")
@@ -197,11 +239,13 @@ def main() -> int:
     )
     args = parser.parse_args()
     if args.expected_head is not None:
-        args.expected_head = args.expected_head.lower()
-        if len(args.expected_head) not in {40, 64} or any(c not in "0123456789abcdef" for c in args.expected_head):
-            parser.error("expected head must be a full 40- or 64-character hexadecimal SHA")
+        args.expected_head = _validate_sha(args.expected_head, "expected head", parser)
+    if args.await_head is not None:
+        args.await_head = _validate_sha(args.await_head, "await head", parser)
     if not (math.isfinite(args.interval_seconds) and math.isfinite(args.timeout_seconds)):
         parser.error("interval and timeout must be finite numbers")
+    if not math.isfinite(args.await_head_seconds) or args.await_head_seconds <= 0 or args.await_head_seconds > 86400:
+        parser.error("await-head-seconds must be a finite number in (0, 86400]")
     # upper bounds keep time.sleep from raising OverflowError (~9.2e9s limit)
     if args.interval_seconds < 1 or args.interval_seconds > 86400 or args.error_threshold <= 0:
         parser.error("interval must be 1-86400 seconds; error threshold must be positive")
@@ -214,12 +258,21 @@ def main() -> int:
         args.error_threshold,
         args.timeout_seconds,
         expected_head=args.expected_head,
+        await_head=args.await_head,
+        await_head_seconds=args.await_head_seconds,
     )
     # Errors before the first successful read still need an unambiguous target.
     # last_snapshot on error/timeout is context, never a fresh status claim.
-    event["watch"] = {"provider": args.provider, "selector": args.selector,
-                      "expected_head": args.expected_head, "allow_no_pipeline": args.allow_no_pipeline,
-                      "cwd": os.getcwd()}
+    watch_meta: dict[str, Any] = {
+        "provider": args.provider,
+        "selector": args.selector,
+        "expected_head": args.expected_head,
+        "allow_no_pipeline": args.allow_no_pipeline,
+        "cwd": os.getcwd(),
+    }
+    if args.await_head is not None:
+        watch_meta["await_head"] = args.await_head
+    event["watch"] = watch_meta
     event["event_time_utc"] = datetime.now(timezone.utc).isoformat()
     print(json.dumps(event, ensure_ascii=True, sort_keys=True))
     return exit_code
