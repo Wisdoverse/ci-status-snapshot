@@ -427,6 +427,252 @@ def test_allow_no_pipeline_cli_routing() -> None:
         assert event["watch"]["allow_no_pipeline"] is expected, event
 
 
+def test_await_head_ignores_stale_head_until_new_head_changes() -> None:
+    old_sha = "1" * 40
+    new_sha = "2" * 40
+    # Stale head even with DONE/ACTION, solid merge_state, and auto_merge=True
+    # must not wake or poison solid_merge_state / auto_merge_on before new_sha appears.
+    stale_done = with_(snapshot("DONE", 0), head_sha=old_sha, merge_state="CLEAN", auto_merge=True)
+    stale_action = with_(snapshot("ACTION", 0), head_sha=old_sha, merge_state="DIRTY", auto_merge=True)
+    new_wait_1 = with_(snapshot("WAIT", 2), head_sha=new_sha, merge_state="checking", auto_merge=False)
+    new_wait_2 = with_(snapshot("WAIT", 1), head_sha=new_sha, merge_state="ci_still_running", auto_merge=False)
+    new_done = with_(snapshot("DONE", 0), head_sha=new_sha, merge_state="checking", auto_merge=False)
+
+    reads = 0
+    states = iter([stale_done, stale_action, new_wait_1, new_wait_2, new_done])
+
+    def next_state() -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        return next(states)
+
+    clock = iter([0.0, 5.0, 10.0, 15.0, 20.0])
+    sleeps: list[float] = []
+    event, exit_code = watch(
+        next_state,
+        10.0,
+        3,
+        120.0,
+        sleep_fn=sleeps.append,
+        monotonic_fn=lambda: next(clock),
+        await_head=new_sha,
+        await_head_seconds=30.0,
+    )
+    assert exit_code == 0
+    assert reads == 5
+    assert event["event"] == "change"
+    assert "initial" not in event
+    assert event["current"]["head_sha"] == new_sha
+    assert event["current"]["conclusion"] == "DONE"
+    assert sleeps == [10.0, 10.0, 10.0, 10.0], sleeps
+
+    # After new_sha is baselined in WAIT, a subsequent push away from new_sha wakes.
+    pushed_again = with_(snapshot("WAIT", 1), head_sha="3" * 40)
+    states2 = iter([stale_action, with_(snapshot("WAIT", 1), head_sha=new_sha), pushed_again])
+    clock2 = iter([0.0, 2.0, 4.0])
+    event2, exit_code2 = watch(
+        lambda: next(states2),
+        10.0,
+        3,
+        120.0,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: next(clock2),
+        await_head=new_sha,
+        await_head_seconds=30.0,
+    )
+    assert exit_code2 == 0 and "initial" not in event2
+    assert event2["current"]["head_sha"] == "3" * 40
+
+
+def test_await_head_emits_initial_when_new_head_already_terminal() -> None:
+    old_sha = "a" * 40
+    new_sha = "b" * 40
+    for conclusion in ("DONE", "ACTION"):
+        reads = 0
+        states = iter([
+            with_(snapshot("WAIT", 1), head_sha=old_sha),
+            with_(snapshot(conclusion, 0), head_sha=new_sha.upper()),
+        ])
+
+        def next_state() -> dict[str, object]:
+            nonlocal reads
+            reads += 1
+            return next(states)
+
+        clock = iter([0.0, 5.0])
+        event, exit_code = watch(
+            next_state,
+            10.0,
+            3,
+            120.0,
+            sleep_fn=lambda _: None,
+            monotonic_fn=lambda: next(clock),
+            await_head=new_sha,
+            await_head_seconds=30.0,
+        )
+        assert exit_code == 0 and reads == 2
+        assert event["event"] == "change"
+        assert event["initial"] is True
+        assert "reason" not in event
+        assert event["current"]["conclusion"] == conclusion
+        assert event["current"]["head_sha"] == new_sha.upper()
+
+
+def test_await_head_expires_with_head_not_observed() -> None:
+    old_sha = "a" * 40
+    new_sha = "b" * 40
+    stale = with_(snapshot("DONE", 0), head_sha=old_sha)
+    for timeout_seconds in (120.0, 0.0):
+        sleeps: list[float] = []
+        clock = iter([0.0, 25.0, 30.0])
+        event, exit_code = watch(
+            lambda: stale,
+            20.0,
+            3,
+            timeout_seconds,
+            sleep_fn=sleeps.append,
+            monotonic_fn=lambda: next(clock),
+            await_head=new_sha,
+            await_head_seconds=30.0,
+        )
+        assert exit_code == 0
+        assert sleeps == [5.0], (timeout_seconds, sleeps)
+        assert event["event"] == "change"
+        assert event["initial"] is True
+        assert event["reason"] == "head_not_observed"
+        assert event["await_head"] == new_sha
+        assert event["current"]["head_sha"] == old_sha
+
+
+def test_await_head_timeout_before_grace_returns_timeout() -> None:
+    old_sha = "a" * 40
+    new_sha = "b" * 40
+    stale = with_(snapshot("WAIT", 1), head_sha=old_sha)
+    for timeout_seconds, await_seconds in [(10.0, 30.0), (30.0, 30.0)]:
+        sleeps: list[float] = []
+        clock = iter([0.0, timeout_seconds - 2.0, timeout_seconds])
+        event, exit_code = watch(
+            lambda: stale,
+            20.0,
+            3,
+            timeout_seconds,
+            sleep_fn=sleeps.append,
+            monotonic_fn=lambda: next(clock),
+            await_head=new_sha,
+            await_head_seconds=await_seconds,
+        )
+        assert exit_code == 3
+        assert sleeps == [2.0], (timeout_seconds, sleeps)
+        assert event["event"] == "timeout"
+        assert "current" not in event
+        assert event["last_snapshot"]["head_sha"] == old_sha
+
+
+def test_await_head_mutual_exclusion_and_missing_head() -> None:
+    try:
+        watch(lambda: snapshot("WAIT", 1), 0, 3, 0, expected_head="a" * 40, await_head="b" * 40)
+        raise AssertionError("expected ValueError when both expected_head and await_head are set")
+    except ValueError as exc:
+        assert "mutually exclusive" in str(exc)
+
+    missing = snapshot("WAIT", 1)
+    missing.pop("head_sha")
+    event, exit_code = watch(lambda: missing, 0, 3, 0, sleep_fn=lambda _: None, await_head="b" * 40)
+    assert exit_code == 2 and event["consecutive_errors"] == 3
+    assert event["last_snapshot"] is None
+
+
+def test_cli_await_head_flags_and_mutual_exclusion() -> None:
+    import io
+    import json
+    from contextlib import redirect_stderr, redirect_stdout
+    from unittest.mock import patch
+
+    import ci_state_watch
+
+    # Passing both --expected-head and --await-head is rejected by argparse
+    for bad_argv in [
+        ["ci_state_watch.py", "--selector", "7", "--expected-head", "a" * 40, "--await-head", "b" * 40],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "short"],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "b" * 40, "--await-head-seconds", "0"],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "b" * 40, "--await-head-seconds", "-5"],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "b" * 40, "--await-head-seconds", "86401"],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "b" * 40, "--await-head-seconds", "nan"],
+        ["ci_state_watch.py", "--selector", "7", "--await-head", "b" * 40, "--await-head-seconds", "inf"],
+    ]:
+        err = io.StringIO()
+        try:
+            with patch("sys.argv", bad_argv), redirect_stderr(err):
+                ci_state_watch.main()
+            raise AssertionError(f"expected SystemExit for {bad_argv}")
+        except SystemExit as exc:
+            assert exc.code != 0, (bad_argv, exc.code)
+
+    # Valid --await-head + --await-head-seconds reaches watch() and sets watch.await_head
+    new_sha = "c" * 40
+    ready = with_(snapshot("DONE", 0), head_sha=new_sha)
+    seen_watch_kwargs: dict[str, object] = {}
+    real_watch = ci_state_watch.watch
+
+    def spy_watch(*args: object, **kwargs: object) -> tuple[dict[str, object], int]:
+        seen_watch_kwargs.update(kwargs)
+        return real_watch(*args, **kwargs)  # type: ignore[arg-type]
+
+    output = io.StringIO()
+    argv = [
+        "ci_state_watch.py",
+        "--provider", "github",
+        "--selector", "87",
+        "--await-head", new_sha.upper(),
+        "--await-head-seconds", "45.5",
+        "--timeout-seconds", "60",
+    ]
+    with patch("sys.argv", argv), patch.object(ci_state_watch, "take_snapshot", return_value=ready), \
+         patch.object(ci_state_watch, "watch", spy_watch), redirect_stdout(output):
+        assert ci_state_watch.main() == 0
+    assert seen_watch_kwargs["await_head"] == new_sha
+    assert seen_watch_kwargs["await_head_seconds"] == 45.5
+    event = json.loads(output.getvalue())
+    assert event["event"] == "change" and event["initial"] is True
+    assert event["watch"]["await_head"] == new_sha
+    assert event["watch"]["expected_head"] is None
+
+    # Without --await-head, watch metadata omits await_head
+    output2 = io.StringIO()
+    argv2 = ["ci_state_watch.py", "--provider", "github", "--selector", "87", "--expected-head", "a" * 40]
+    with patch("sys.argv", argv2), patch.object(ci_state_watch, "take_snapshot", return_value=ready), \
+         redirect_stdout(output2):
+        assert ci_state_watch.main() == 0
+    event2 = json.loads(output2.getvalue())
+    assert "await_head" not in event2["watch"]
+
+
+def test_take_snapshot_auto_provider_passes_selector_with_fallback() -> None:
+    from unittest.mock import patch
+
+    import ci_state_watch
+
+    seen_selectors: list[str] = []
+
+    def detect_with_selector(selector: str) -> str:
+        seen_selectors.append(selector)
+        return "github"
+
+    def detect_no_args() -> str:
+        seen_selectors.append("<no-arg>")
+        return "gitlab"
+
+    with patch.object(ci_state_watch, "detect_provider", detect_with_selector), \
+         patch.object(ci_state_watch, "github_snapshot", return_value={"provider": "github"}):
+        assert ci_state_watch.take_snapshot("auto", "https://github.com/o/r/pull/1")["provider"] == "github"
+    assert seen_selectors == ["https://github.com/o/r/pull/1"]
+
+    with patch.object(ci_state_watch, "detect_provider", detect_no_args), \
+         patch.object(ci_state_watch, "gitlab_snapshot", return_value={"provider": "gitlab"}):
+        assert ci_state_watch.take_snapshot("auto", "7")["provider"] == "gitlab"
+    assert seen_selectors == ["https://github.com/o/r/pull/1", "<no-arg>"]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

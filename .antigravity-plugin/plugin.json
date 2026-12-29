@@ -1,0 +1,20 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ci-status-snapshot",
+  "displayName": "CI Status Snapshot",
+  "version": "0.2.4",
+  "description": "Token-efficient GitLab CI, GitHub Checks, MR, and PR status handling: one-shot snapshots, a silent local watcher, and GitLab auto-merge delegation.",
+  "suggestedPrompts": [
+    "Inspect CI once for this branch and delegate any wait to the silent local watcher",
+    "Did CI pass on the current PR or MR?",
+    "Merge this MR when checks pass"
+  ],
+  "author": {
+    "name": "Wisdoverse",
+    "url": "https://github.com/Wisdoverse"
+  },
+  "homepage": "https://github.com/Wisdoverse/ci-status-snapshot",
+  "repository": "https://github.com/Wisdoverse/ci-status-snapshot",
+  "license": "Apache-2.0",
+  "keywords": ["ci", "gitlab", "github", "auto-merge", "token-efficiency"]
+}

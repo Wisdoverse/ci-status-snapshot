@@ -4,11 +4,11 @@ Use the target project's checkout. A diagnostic request is read-only. Cancel or 
 
 ## Identify the blocker
 
-Reuse the delegate's job list if available. Otherwise set `pipeline_id` to the affected pipeline and fetch relevant metadata. A page with 100 jobs may omit the failing job.
+Reuse the delegate's job list if available. Otherwise set `pipeline_id` to the affected pipeline and fetch relevant metadata. Server-side `scope[]` filtering keeps failing, canceled, and manual jobs on page 1.
 
 ```bash
 set -o pipefail
-glab api "projects/:fullpath/pipelines/$pipeline_id/jobs?per_page=100" \
+glab api "projects/:fullpath/pipelines/$pipeline_id/jobs?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual" \
     | jq -r '.[] | select(.status=="failed" or .status=="canceled" or .status=="manual")
              | [.id,.name,.stage,.status,.failure_reason,.web_url] | @tsv'
 ```

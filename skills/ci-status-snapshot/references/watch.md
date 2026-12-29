@@ -6,19 +6,30 @@ Use the attached watcher only while the task needs a later result. A request to 
 
 1. Retain the checkout, provider, PR or MR number, head, target branch, delegation state, and tool handle across handoffs. Reuse a live watcher for the same repository, request, and head. Confirm it exited before replacing it.
 2. Check how the runtime delivers results before launch. Use an attached invocation that can last for the intended wait. Never detach with `nohup`, `&`, or a separate terminal. If the runtime cannot deliver or retrieve the result, report the limitation and retain the unfinished target and head.
-3. Set `provider` to `github` or `gitlab`. Pin `number` to the PR number or MR IID in this checkout. Pass the full snapshot `head_sha` or delegate `sha` as `head`. Omit `--expected-head` only without a prior snapshot. Carry over any justified `--allow-no-pipeline`.
+3. Set `provider` to `github` or `gitlab`. Pin `number` to the PR number or MR IID in this checkout. Pass the full snapshot `head_sha`, delegate `sha`, or pushed commit SHA as `head`. Use `--expected-head "$head"` for a handoff from a prior snapshot of that head. The watcher wakes immediately if the remote head already moved. Use `--await-head "$head"` right after `git push` of `$head`. The watcher waits up to `--await-head-seconds` for the remote PR or MR to show the new SHA instead of waking early on the previous head. The default grace window is 30 seconds. If the head never arrives before the grace window ends, the watcher emits `reason: "head_not_observed"`. The `--expected-head` and `--await-head` flags are mutually exclusive. Omit both flags only without a prior snapshot or pushed head. Carry over any justified `--allow-no-pipeline`.
 
 ```bash
+# Handoff from a prior snapshot
 python3 "$SKILL_DIR/scripts/ci_state_watch.py" \
     --provider "$provider" --selector "${number:?}" --expected-head "$head"
+
+# Watch right after git push
+python3 "$SKILL_DIR/scripts/ci_state_watch.py" \
+    --provider "$provider" --selector "${number:?}" --await-head "$head"
 ```
 
 Keep the default 30-second interval and 7200-second timeout unless the task needs a different budget. Only `--timeout-seconds 0` disables the limit. Use it only with guaranteed cleanup.
 
-Inspect the launch result immediately. A completed event needs handling, even on exit zero. Report an armed watcher only for a live handle with a working result path. Continue independent work while it runs.
+Inspect the launch result immediately. A completed event needs handling, even on exit zero. Report an armed watcher only for a live handle with a working result path. Continue independent work while it runs, and never collect a completed handle twice or promise a wake-up the runtime cannot deliver.
 
-- If the runtime guarantees completion notification, consume it once. Claude Code's background Bash can provide this when supported.
-- If the runtime returns a session or cell, collect that same handle with its result tool, such as `write_stdin` or `wait`. Prefer blocking retrieval inside one attached invocation. Avoid rapid empty reads. Never collect a completed handle twice or promise a wake-up the runtime cannot deliver.
+Each runtime uses its own native tool to reach the same result. An immediate `initial` event returns in the launch turn, a pending `WAIT` runs at zero model-turn cost, and the single exit JSON wakes or returns once.
+
+| Runtime | Launch | Collect single exit event | Stop before replacing |
+| --- | --- | --- | --- |
+| Antigravity | `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 5000`, and `NotificationTimeoutSeconds` omitted so only process exit notifies. An `initial` event returns in the same turn; a `WAIT` baseline backgrounds as a task. | End the turn once independent work finishes. Antigravity wakes the session automatically with the exit code and JSON stdout when the task exits. Never poll `manage_task` or `schedule`. | `manage_task` with `Action: "kill"` on the retained `TaskId`, then confirm exit. |
+| Claude Code | `Bash` with `run_in_background: true`. Check immediate output in case the watcher exited during startup. | Continue independent work or end the turn and consume the background task completion notification once. Never loop `sleep` or `/loop`. | `TaskStop` on the retained background task handle before starting a new watcher. |
+| Codex | Interactive `exec_command` with a short `yield_time_ms` so an `initial` event returns at once while a `WAIT` baseline returns a `session_id`. | Collect that same `session_id` with blocking `write_stdin` using empty `chars` and a large `yield_time_ms` inside the active turn or active `create_goal` run. One-shot `codex exec` cannot wake after turn end, so wait only within the turn budget or report the limit. | Send Ctrl-C via `write_stdin` or close the session handle and confirm exit. |
+| Other runtimes | Attached tool call with a documented completion notification or blocking handle retrieval covering the wait budget. | Consume the single completion notification or blocking wait tool once, avoiding rapid empty reads. If neither exists, report the limitation instead of arming. | Use the runtime's documented stop tool and confirm exit. |
 
 ## Handle the single exit event
 

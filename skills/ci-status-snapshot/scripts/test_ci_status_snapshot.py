@@ -54,6 +54,8 @@ def gl(
     draft: bool = False,
     allow_no_pipeline: bool = False,
     head_pipeline: Any = _UNSET,
+    sha: str | None = None,
+    pipeline_sha: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "iid": 3,
@@ -62,10 +64,15 @@ def gl(
         "detailed_merge_status": gate,
         "merge_status": merge_status,
     }
+    if sha is not None:
+        payload["sha"] = sha
     if head_pipeline is not _UNSET:
         payload["head_pipeline"] = head_pipeline
     elif pipeline is not None:
-        payload["head_pipeline"] = {"id": 9, "status": pipeline}
+        hp: dict[str, Any] = {"id": 9, "status": pipeline}
+        if pipeline_sha is not None:
+            hp["sha"] = pipeline_sha
+        payload["head_pipeline"] = hp
     stub(payload)
     return css.gitlab_snapshot("3", allow_no_pipeline=allow_no_pipeline)
 
@@ -472,6 +479,109 @@ def test_allow_no_pipeline_cli_routing() -> None:
                  patch("sys.argv", argv), redirect_stdout(io.StringIO()):
                 assert css.main() == 0
             assert calls == [(provider, "12", expected)], (provider, flags, calls)
+
+
+def test_gitlab_head_pipeline_sha_mismatch() -> None:
+    new_sha = "a" * 40
+    old_sha = "b" * 40
+
+    # Old green pipeline never produces DONE, even with mergeable and allow_no_pipeline=True
+    for flag in (False, True):
+        snap = gl(pipeline="success", gate="mergeable", sha=new_sha, pipeline_sha=old_sha, allow_no_pipeline=flag)
+        assert snap["conclusion"] == "WAIT", (flag, snap)
+        assert snap["reason"] == "head pipeline does not match MR head", (flag, snap)
+        assert snap["blockers"] == ["head pipeline does not match MR head"], (flag, snap)
+        assert snap["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, (flag, snap)
+
+    # Old failed/canceled/manual/skipped pipeline must not trigger ACTION on the new head
+    for status, gate in [
+        ("failed", "mergeable"),
+        ("canceled", "mergeable"),
+        ("manual", "mergeable"),
+        ("skipped", "ci_must_pass"),
+        ("skipped", ""),
+    ]:
+        snap = gl(pipeline=status, gate=gate, sha=new_sha, pipeline_sha=old_sha)
+        assert snap["conclusion"] == "WAIT", (status, gate, snap)
+        assert snap["reason"] == "head pipeline does not match MR head", (status, gate, snap)
+        assert "head pipeline does not match MR head" in snap["blockers"], (status, gate, snap)
+        assert snap["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, (status, gate, snap)
+
+    # MR-level terminal, action, draft, and human gates keep their precedence over mismatch
+    precedence_cases = [
+        ({"state": "merged", "gate": "not_open", "pipeline": "failed"}, "DONE", "MR is merged"),
+        ({"state": "closed", "gate": "not_open", "pipeline": "failed"}, "DONE", "MR is closed"),
+        ({"gate": "conflict", "pipeline": "failed"}, "ACTION", "merge state: conflict"),
+        ({"gate": "", "merge_status": "cannot_be_merged", "pipeline": "failed"}, "ACTION", "merge state: cannot_be_merged"),
+        ({"gate": "mergeable", "draft": True, "pipeline": "failed"}, "WAIT", "draft"),
+        ({"gate": "not_approved", "pipeline": "failed"}, "WAIT", "merge gate: not_approved"),
+        ({"gate": "discussions_not_resolved", "pipeline": "success"}, "WAIT", "merge gate: discussions_not_resolved"),
+    ]
+    for kwargs, expected_conclusion, expected_reason in precedence_cases:
+        snap = gl(sha=new_sha, pipeline_sha=old_sha, **kwargs)
+        assert (snap["conclusion"], snap["reason"]) == (expected_conclusion, expected_reason), (kwargs, snap)
+        assert snap["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, (kwargs, snap)
+
+    # Matching sha (case-insensitive) still returns DONE with real ci metadata
+    matched = gl(pipeline="success", gate="mergeable", sha=new_sha, pipeline_sha=new_sha.upper())
+    assert matched["conclusion"] == "DONE" and matched["blockers"] == [], matched
+    assert matched["ci"]["pipeline_id"] == 9 and matched["ci"]["status"] == "success", matched
+
+    # Omitting sha on MR or pipeline keeps working without false mismatch
+    for sha_val, pipe_sha_val in [(new_sha, None), (None, old_sha), (None, None)]:
+        snap = gl(pipeline="success", gate="mergeable", sha=sha_val, pipeline_sha=pipe_sha_val)
+        assert snap["conclusion"] == "DONE" and snap["ci"]["pipeline_id"] == 9, (sha_val, pipe_sha_val, snap)
+
+    assert css.classify_gitlab(
+        "opened", "failed", "mergeable", "", False, pipeline_observed=True, pipeline_head_mismatch=True
+    ) == ("WAIT", "pipeline_head_mismatch", "head pipeline does not match MR head")
+
+
+def test_detect_provider_urls_and_env() -> None:
+    import io
+    import os
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, {}, clear=True), patch.object(css, "git_value", return_value="git@code.internal:team/repo.git"):
+        assert css.detect_provider("https://code.internal/team/repo/-/merge_requests/42") == "gitlab"
+        assert css.detect_provider("http://code.internal/team/repo/-/merge_requests/42") == "gitlab"
+        assert css.detect_provider("https://code.internal/team/repo/pull/19") == "github"
+        assert css.detect_provider("http://code.internal/team/repo/pull/19") == "github"
+        assert css.detect_provider("42") == "unknown"
+        assert css.detect_provider() == "unknown"
+
+    with patch.dict(os.environ, {"GITLAB_HOST": "git.internal"}, clear=True), patch.object(css, "git_value", return_value="git@code.internal:team/repo.git"):
+        assert css.detect_provider() == "gitlab"
+        assert css.detect_provider("42") == "gitlab"
+        assert css.detect_provider("https://ghe.internal/org/repo/pull/7") == "github"
+
+    with patch.dict(os.environ, {"CI_SERVER_HOST": "git.internal"}, clear=True), patch.object(css, "git_value", return_value=""):
+        assert css.detect_provider() == "gitlab"
+
+    with patch.dict(os.environ, {"GH_HOST": "ghe.internal"}, clear=True), patch.object(css, "git_value", return_value="git@code.internal:team/repo.git"):
+        assert css.detect_provider() == "github"
+        assert css.detect_provider("https://git.internal/group/proj/-/merge_requests/5") == "gitlab"
+
+    # Remote origin beats env fallback when selector is not a URL
+    with patch.dict(os.environ, {"GITLAB_HOST": "git.internal"}, clear=True), patch.object(css, "git_value", return_value="git@github.com:org/repo.git"):
+        assert css.detect_provider("12") == "github"
+
+    # main() forwards --selector to detect_provider when --provider is auto
+    seen: list[str | None] = []
+    selector_url = "https://code.internal/team/repo/-/merge_requests/42"
+
+    def fake_gitlab(selector: str | None, allow_no_pipeline: bool = False) -> dict[str, Any]:
+        seen.append(selector)
+        return {"conclusion": "WAIT"}
+
+    with patch.dict(os.environ, {}, clear=True), \
+         patch.object(css, "git_value", return_value="git@code.internal:team/repo.git"), \
+         patch.object(css, "gitlab_snapshot", fake_gitlab), \
+         patch("sys.argv", ["ci_status_snapshot.py", "--selector", selector_url, "--json"]), \
+         redirect_stdout(io.StringIO()):
+        assert css.main() == 0
+    assert seen == [selector_url], seen
 
 
 def test_gitlab_auto_merge_read_from_every_field_name() -> None:

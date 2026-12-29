@@ -22,7 +22,7 @@ Missing CI is `WAIT` on both providers: right after a push GitLab can report `me
 
 ## Install
 
-The repository is its own plugin marketplace, so both hosts install it in two commands.
+Install the plugin from this repository in Claude Code, Codex, or Antigravity.
 
 ### Claude Code
 
@@ -54,12 +54,21 @@ codex plugin add ci-status-snapshot@ci-status-snapshot
 
 Do not remove the marketplace for other installation errors; inspect the reported error first.
 
+### Antigravity
+
+```bash
+agy plugin install https://github.com/Wisdoverse/ci-status-snapshot
+```
+
+Without the `agy` CLI, clone or symlink this repository to `~/.gemini/config/plugins/ci-status-snapshot` for all workspaces, or `.agents/plugins/ci-status-snapshot` inside one project.
+
 ### Uninstall
 
 | Host | Command |
 | --- | --- |
 | Claude Code | `/plugin uninstall ci-status-snapshot@ci-status-snapshot` |
 | Codex | `codex plugin remove ci-status-snapshot@ci-status-snapshot` |
+| Antigravity | `agy plugin uninstall ci-status-snapshot` |
 
 ### Manual copy (fallback)
 
@@ -70,6 +79,8 @@ Without the plugin system, copy or symlink the skill directory into the host's s
 ln -s "$PWD/skills/ci-status-snapshot" ~/.codex/skills/ci-status-snapshot
 # Claude Code
 ln -s "$PWD/skills/ci-status-snapshot" ~/.claude/skills/ci-status-snapshot
+# Antigravity
+ln -s "$PWD/skills/ci-status-snapshot" ~/.gemini/config/skills/ci-status-snapshot
 ```
 
 Do not keep a manual copy and the plugin install side by side — the skill would register twice.
@@ -94,7 +105,7 @@ python3 "$SKILL_DIR/scripts/ci_status_snapshot.py" --provider gitlab --selector 
 
 ### Wait for a decision
 
-Set `head_sha` from the preceding snapshot. Omit `--expected-head` when starting without one. A pinned selector prevents checkout changes from redirecting the watcher.
+Set `head_sha` from the preceding snapshot. Use `--await-head` right after `git push` to tolerate post-push propagation lag instead of waking on the previous SHA. Omit both head flags when starting without a known head. A pinned selector prevents checkout changes from redirecting the watcher.
 
 ```bash
 python3 "$SKILL_DIR/scripts/ci_state_watch.py" --provider github --selector 123 --expected-head "${head_sha:?}"
@@ -130,13 +141,18 @@ No test framework required; each file runs standalone and is also collectible by
 python3 skills/ci-status-snapshot/scripts/test_ci_status_snapshot.py
 python3 skills/ci-status-snapshot/scripts/test_ci_state_watch.py
 python3 skills/ci-status-snapshot/scripts/test_ci_merge_delegate.py
+python3 skills/ci-status-snapshot/scripts/test_plugin_manifests.py
 
 python3 -m pytest skills/ci-status-snapshot/scripts -q
 ```
 
 ## Limitations
 
-Provider auto-detection matches the literal strings `github`/`gitlab` in the `origin` URL, so self-hosted hosts need an explicit `--provider`. `ci_merge_delegate.py` talks to the host `glab` infers from the repo remote and never passes `--hostname`, so an MR URL selector pointing at a different host is not routed there: `--project` only changes the project path, which can read the same IID off the wrong instance. Run the helper from a checkout of that host's project. GitLab servers older than 15.6 have no `detailed_merge_status`, and the deprecated `merge_status` only proves the branches merge cleanly, so those MRs never reach `DONE` from a green pipeline; snapshot again after the merge, or upgrade the server.
+Provider auto-detection checks `/-/merge_requests/` and `/pull/` URLs, `github` or `gitlab` in the `origin` URL, and the `GITLAB_HOST`, `CI_SERVER_HOST`, or `GH_HOST` environment variables. Self-hosted setups that match none of those signals need an explicit `--provider`.
+
+In `ci_merge_delegate.py`, MR URL selectors pass `--hostname` to `glab api`. Numeric IID selectors still run against the checkout's GitLab host, so run them from a checkout of that host's project.
+
+GitLab servers older than 15.6 have no `detailed_merge_status`, and the deprecated `merge_status` only proves that the branches merge cleanly. Those MRs never reach `DONE` from a green pipeline. Snapshot again after the merge, or upgrade the server.
 
 ## License
 

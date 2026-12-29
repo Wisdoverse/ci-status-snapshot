@@ -62,6 +62,23 @@ def first(data: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def head_pipeline(data: dict[str, Any]) -> dict[str, Any]:
+    pipeline = first(data, "head_pipeline", "headPipeline", "pipeline") or {}
+    return pipeline if isinstance(pipeline, dict) else {}
+
+
+def is_pipeline_head_mismatch(data: dict[str, Any], pipeline: dict[str, Any]) -> bool:
+    if first(pipeline, "id", "iid") is None:
+        return False
+    head = text(data.get("sha")).lower()
+    p_sha = text(pipeline.get("sha")).lower()
+    return bool(head and p_sha and p_sha != head)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -73,13 +90,14 @@ def load_json_or_die(raw: str, source: str) -> Any:
         raise SystemExit(f"Could not parse JSON from {source}: {exc}") from exc
 
 
-def parse_gitlab_url(value: str) -> tuple[str | None, str | None]:
+def parse_gitlab_url(value: str) -> tuple[str | None, str | None, str | None]:
     parsed = urlparse(value)
     match = re.search(r"/-/merge_requests/(\d+)(?:/|$)", parsed.path)
     if not match:
-        return None, None
+        return None, None, None
     project_path = parsed.path[: match.start()].strip("/")
-    return project_path or None, match.group(1)
+    hostname = parsed.hostname or None if parsed.scheme.lower() in {"http", "https"} else None
+    return hostname, project_path or None, match.group(1)
 
 
 def project_from_remote() -> str:
@@ -100,8 +118,8 @@ def project_from_remote() -> str:
     return path
 
 
-def resolve_project_and_mr(project: str | None, selector: str) -> tuple[str, str]:
-    url_project, url_mr = parse_gitlab_url(selector)
+def resolve_target(project: str | None, selector: str) -> tuple[str | None, str, str]:
+    url_hostname, url_project, url_mr = parse_gitlab_url(selector)
     mr = url_mr or selector
     if not re.fullmatch(r"\d+", mr):
         raise SystemExit("--selector must be a GitLab MR IID or MR URL")
@@ -109,7 +127,7 @@ def resolve_project_and_mr(project: str | None, selector: str) -> tuple[str, str
     resolved_project = project or url_project or os.environ.get("CI_PROJECT_ID") or project_from_remote()
     if not resolved_project:
         raise SystemExit("Could not determine GitLab project; pass --project <id-or-path>")
-    return resolved_project, mr
+    return url_hostname, resolved_project, mr
 
 
 def project_api_id(project: str) -> str:
@@ -118,14 +136,27 @@ def project_api_id(project: str) -> str:
     return quote(project, safe="")
 
 
-def glab_api(path: str, timeout: int = 25, extra: Sequence[str] = ()) -> tuple[int, Any | None, str]:
-    code, out, err = run(["glab", "api", path, *extra], timeout=timeout)
+def glab_api(
+    path: str,
+    timeout: int = 25,
+    extra: Sequence[str] = (),
+    hostname: str | None = None,
+) -> tuple[int, Any | None, str]:
+    cmd = ["glab", "api"]
+    if hostname:
+        cmd.extend(["--hostname", hostname])
+    cmd.extend([path, *extra])
+    code, out, err = run(cmd, timeout=timeout)
     if code != 0:
         return code, None, err or out
     return 0, load_json_or_die(out, f"glab api {path}"), ""
 
 
-def failed_jobs(project: str, pipeline_id: Any) -> tuple[list[dict[str, Any]] | None, str]:
+def failed_jobs(
+    project: str,
+    pipeline_id: Any,
+    hostname: str | None = None,
+) -> tuple[list[dict[str, Any]] | None, str]:
     """Return (jobs, error). Never (empty list, "") on failure.
 
     An API/parse error that returned [] would read as "the pipeline failed but no
@@ -135,7 +166,11 @@ def failed_jobs(project: str, pipeline_id: Any) -> tuple[list[dict[str, Any]] | 
     if pipeline_id in (None, ""):
         return None, "merge request has no head pipeline id"
     try:
-        code, data, err = glab_api(f"projects/{project_api_id(project)}/pipelines/{pipeline_id}/jobs?per_page=100")
+        code, data, err = glab_api(
+            f"projects/{project_api_id(project)}/pipelines/{pipeline_id}/jobs"
+            "?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual",
+            hostname=hostname,
+        )
     except SystemExit as exc:  # load_json_or_die: glab printed something that is not JSON
         return None, str(exc)
     if code != 0:
@@ -162,8 +197,8 @@ def failed_jobs(project: str, pipeline_id: Any) -> tuple[list[dict[str, Any]] | 
     return jobs, ""
 
 
-def attach_failed_jobs(result: dict[str, Any], project: str) -> None:
-    jobs, jobs_error = failed_jobs(project, result.get("pipeline_id"))
+def attach_failed_jobs(result: dict[str, Any], project: str, hostname: str | None = None) -> None:
+    jobs, jobs_error = failed_jobs(project, result.get("pipeline_id"), hostname=hostname)
     if jobs_error:
         result["failed_jobs_error"] = jobs_error
     else:
@@ -171,9 +206,7 @@ def attach_failed_jobs(result: dict[str, Any], project: str) -> None:
 
 
 def base_result(result: str, project: str, mr: str, data: dict[str, Any]) -> dict[str, Any]:
-    pipeline = first(data, "head_pipeline", "headPipeline", "pipeline") or {}
-    if not isinstance(pipeline, dict):
-        pipeline = {}
+    pipeline = head_pipeline(data)
     return {
         "result": result,
         "provider": "gitlab",
@@ -202,9 +235,9 @@ def print_result(payload: dict[str, Any], as_json: bool) -> None:
 
 
 def supervise_gitlab_mr(args: argparse.Namespace) -> int:
-    project, mr = resolve_project_and_mr(args.project, args.selector)
+    hostname, project, mr = resolve_target(args.project, args.selector)
     try:
-        code, data, err = glab_api(f"projects/{project_api_id(project)}/merge_requests/{mr}")
+        code, data, err = glab_api(f"projects/{project_api_id(project)}/merge_requests/{mr}", hostname=hostname)
     except SystemExit as exc:
         # glab can exit 0 and print a proxy/login page instead of JSON; that is an
         # api_error like any other, not a bare exit 1 outside the 0/2/3/4 contract
@@ -229,8 +262,18 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
     # that reports a literal "unknown" status, and those must not classify alike.
     # Missing -> "" (no CI to judge); present -> the literal status, which
     # classify_gitlab fail-closes if it recognizes none of its tables.
-    no_pipeline = result["pipeline_id"] in (None, "")
-    pipeline_status = "" if no_pipeline else norm(result["pipeline_status"])
+    # A head_pipeline for an older commit is treated as no pipeline for the new
+    # head (never allowing --allow-no-pipeline to promote it), while MR-level
+    # blockers like conflict/not_approved/draft still classify accurately.
+    stale_pipeline = norm(data.get("state")) == "opened" and is_pipeline_head_mismatch(data, head_pipeline(data))
+    if stale_pipeline:
+        result["pipeline_id"] = None
+        result["pipeline_status"] = "unknown"
+        no_pipeline = True
+        pipeline_status = ""
+    else:
+        no_pipeline = result["pipeline_id"] in (None, "")
+        pipeline_status = "" if no_pipeline else norm(result["pipeline_status"])
     _conclusion, cause, _reason = classify_gitlab(
         norm(data.get("state")),
         pipeline_status,
@@ -238,7 +281,7 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
         norm(first(data, "merge_status", "mergeStatus")),
         result["draft"],
         pipeline_observed=not no_pipeline,
-        allow_no_pipeline=args.allow_no_pipeline,
+        allow_no_pipeline=False if stale_pipeline else args.allow_no_pipeline,
     )
 
     if cause == "merged":
@@ -261,7 +304,7 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
         # terminal CI state (failed/canceled/manual, or skipped where the gate
         # requires a pipeline): hand over the jobs the agent has to triage
         result["result"] = f"pipeline_{pipeline_status}"
-        attach_failed_jobs(result, project)
+        attach_failed_jobs(result, project, hostname=hostname)
         print_result(result, args.json)
         return 2
 
@@ -330,26 +373,15 @@ RETARGET_NOTE_AUTO = "this merge request now targets the"
 ENABLE_FIELDS = ("--field", "merge_when_pipeline_succeeds=true", "--field", "auto_merge=true")
 
 
-def api_json(path: str, *extra: str) -> tuple[Any, str]:
+def api_json(path: str, *extra: str, hostname: str | None = None) -> tuple[Any, str]:
     """(payload, "") or (None, error). A non-JSON body is an error like any other."""
     try:
-        code, data, err = glab_api(path, extra=extra)
+        code, data, err = glab_api(path, extra=extra, hostname=hostname)
     except SystemExit as exc:
         return None, str(exc)
     if code != 0:
         return None, err or f"glab api exited {code}"
     return data, ""
-
-
-
-
-def head_pipeline(data: dict[str, Any]) -> dict[str, Any]:
-    pipeline = first(data, "head_pipeline", "headPipeline", "pipeline") or {}
-    return pipeline if isinstance(pipeline, dict) else {}
-
-
-def text(value: Any) -> str:
-    return str(value or "").strip()
 
 
 def parse_gitlab_time(value: Any) -> datetime | None:
@@ -398,7 +430,7 @@ def eligibility_refusal(data: dict[str, Any]) -> str:
         return "no_pipeline_observed"
     if not (text(pipeline.get("sha")) and first(pipeline, "status") and pipeline.get("created_at")):
         return "pipeline_metadata_missing"
-    if text(pipeline.get("sha")) != head:
+    if is_pipeline_head_mismatch(data, pipeline):
         return "pipeline_head_mismatch"
     if norm(pipeline.get("status")) != "running":
         return "pipeline_not_running"
@@ -450,7 +482,7 @@ def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[st
 
 
 def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
-    project, mr = resolve_project_and_mr(args.project, args.selector)
+    hostname, project, mr = resolve_target(args.project, args.selector)
     mr_path = f"projects/{project_api_id(project)}/merge_requests/{mr}"
 
     def emit(result: str, data: dict[str, Any], code: int, **extra: Any) -> int:
@@ -462,7 +494,7 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
             payload["merge_commit"] = first(data, "merge_commit_sha", "mergeCommitSha")
         payload.update(extra)
         if result.startswith("pipeline_"):
-            attach_failed_jobs(payload, project)
+            attach_failed_jobs(payload, project, hostname=hostname)
         print_result(payload, args.json)
         return code
 
@@ -481,13 +513,13 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
         )
         return 4
 
-    before, error = api_json(mr_path)
+    before, error = api_json(mr_path, hostname=hostname)
     if error or not isinstance(before, dict):
         return api_error(error or "unexpected merge request payload: expected a JSON object", put_attempted=False)
 
     pipeline = head_pipeline(before)
     pipeline_status = norm(first(pipeline, "status", "detailedStatus", "detailed_status"))
-    if norm(before.get("state")) == "opened":
+    if norm(before.get("state")) == "opened" and not is_pipeline_head_mismatch(before, pipeline):
         _conclusion, cause, _reason = classify_gitlab(
             "opened",
             pipeline_status,
@@ -505,7 +537,8 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
         return emit("enable_refused", before, 3, reason=refusal, put_attempted=False)
 
     notes, error = api_json(
-        f"{mr_path}/notes?order_by=created_at&sort=desc&per_page={NOTES_PAGE_SIZE}&page=1"
+        f"{mr_path}/notes?order_by=created_at&sort=desc&per_page={NOTES_PAGE_SIZE}&page=1",
+        hostname=hostname,
     )
     if error:
         return api_error(error, put_attempted=False)
@@ -519,13 +552,19 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
     # exactly one PUT, never retried: the sha guard makes GitLab refuse (409)
     # if the source head moved since the read above
     _response, put_error = api_json(
-        f"{mr_path}/merge", "--method", "PUT", *ENABLE_FIELDS, "--raw-field", f"sha={text(before.get('sha'))}"
+        f"{mr_path}/merge",
+        "--method",
+        "PUT",
+        *ENABLE_FIELDS,
+        "--raw-field",
+        f"sha={text(before.get('sha'))}",
+        hostname=hostname,
     )
     extra: dict[str, Any] = {"put_attempted": True}
     if put_error:
         extra["put_error"] = put_error
 
-    after, error = api_json(mr_path)
+    after, error = api_json(mr_path, hostname=hostname)
     if error or not isinstance(after, dict):
         return api_error(error or "unexpected merge request payload: expected a JSON object", **extra)
     result, code, reason = confirmed_outcome(before, after)
