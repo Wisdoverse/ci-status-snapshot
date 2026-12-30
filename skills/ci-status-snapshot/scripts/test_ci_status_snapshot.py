@@ -838,6 +838,236 @@ def test_github_hardening_reruns_rollup_buckets_state_and_blockers() -> None:
         assert snap["conclusion"] == "DONE" and snap["blockers"] == [], (terminal, snap)
 
 
+def test_gitlab_merged_results_and_merge_train_sha_verification() -> None:
+    mr_sha = "b1c07d7a4cab3a6888dc25ce02d11d86a14205d9"
+    target_sha = "0cb9d0313f220d448b8092c1933a700d782e749c"
+    merge_sha = "c30c4f6ab9dc5e539c81d9db33f6be57be52ee2c"
+    train_sha = "5f08960e8e2d204973ab6b861a4bf54e23058a67"
+    other_sha = "260fed962c1efe304970ceca5af2c67ba6c169eb"
+
+    def run_seq(
+        selector: str,
+        mr_payload: dict[str, Any],
+        commit_response: tuple[int, str, str] | None = None,
+    ) -> tuple[list[list[str]], dict[str, Any]]:
+        calls: list[list[str]] = []
+        original_run = css.run
+
+        def fake_run(cmd: list[str], timeout: int = 25) -> tuple[int, str, str]:
+            calls.append(cmd)
+            if len(calls) == 1:
+                return 0, json.dumps(mr_payload), ""
+            if commit_response is None:
+                raise AssertionError(f"unexpected extra command: {cmd}")
+            return commit_response
+
+        css.run = fake_run
+        try:
+            snap = css.gitlab_snapshot(selector)
+        finally:
+            css.run = original_run
+        return calls, snap
+
+    # source_sha matching or mismatching resolves with zero extra API calls
+    calls, snap = run_seq(
+        "820",
+        {
+            "iid": 820,
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {
+                "id": 6661,
+                "sha": merge_sha,
+                "source_sha": mr_sha.upper(),
+                "ref": "refs/merge-requests/820/merge",
+                "status": "success",
+            },
+        },
+    )
+    assert len(calls) == 1 and snap["conclusion"] == "DONE" and snap["ci"]["pipeline_id"] == 6661, (calls, snap)
+
+    calls, snap = run_seq(
+        "820",
+        {
+            "iid": 820,
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {
+                "id": 6661,
+                "sha": merge_sha,
+                "source_sha": other_sha,
+                "ref": "refs/merge-requests/820/merge",
+                "status": "success",
+            },
+        },
+    )
+    assert len(calls) == 1 and snap["conclusion"] == "WAIT" and snap["ci"]["status"] == "head_mismatch", (calls, snap)
+
+    # /merge and /train synthetic merge commits verify via parent_ids[1:]
+    for ref, pipe_sha, state, gate, pipe_status, expected_conclusion in [
+        ("refs/merge-requests/820/merge", merge_sha, "opened", "ci_must_pass", "failed", "ACTION"),
+        ("refs/merge-requests/820/merge", merge_sha, "opened", "mergeable", "success", "DONE"),
+        ("refs/merge-requests/820/train", train_sha, "opened", "ci_still_running", "running", "WAIT"),
+        ("refs/merge-requests/820/train", train_sha, "merged", "not_open", "success", "DONE"),
+    ]:
+        calls, snap = run_seq(
+            "820",
+            {
+                "iid": 820,
+                "project_id": 1,
+                "state": state,
+                "sha": mr_sha,
+                "detailed_merge_status": gate,
+                "head_pipeline": {
+                    "id": 6669,
+                    "project_id": 1,
+                    "sha": pipe_sha,
+                    "ref": ref,
+                    "status": pipe_status,
+                    "web_url": "https://gitlab.example.test/g/p/-/pipelines/6669",
+                },
+            },
+            commit_response=(0, json.dumps({"id": pipe_sha, "parent_ids": [target_sha, mr_sha.upper()]}), ""),
+        )
+        assert calls == [
+            ["glab", "api", "projects/:fullpath/merge_requests/820"],
+            ["glab", "api", f"projects/1/repository/commits/{pipe_sha}"],
+        ], (ref, calls)
+        assert snap["conclusion"] == expected_conclusion, (ref, snap)
+        assert snap["ci"]["pipeline_id"] == 6669 and snap["ci"]["status"] == pipe_status, (ref, snap)
+
+    # URL selector routes --hostname and project path to the commit lookup
+    url = "https://gitlab.example.test/group/sub/proj/-/merge_requests/820"
+    calls, snap = run_seq(
+        url,
+        {
+            "iid": 820,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6669, "sha": train_sha, "ref": "refs/merge-requests/820/train", "status": "success"},
+        },
+        commit_response=(0, json.dumps({"parent_ids": [target_sha, other_sha, mr_sha]}), ""),
+    )
+    assert calls[1] == [
+        "glab",
+        "api",
+        "--hostname",
+        "gitlab.example.test",
+        f"projects/group%2Fsub%2Fproj/repository/commits/{train_sha}",
+    ], calls
+    assert snap["conclusion"] == "DONE" and snap["ci"]["pipeline_id"] == 6669, snap
+
+    # Project fallback order: pipeline.project_id, then parsed web_url path
+    for mr_extra, pipe_extra, expected_proj in [
+        ({}, {"project_id": 77}, "77"),
+        ({"web_url": "https://gitlab.example.test/org/repo/-/merge_requests/820"}, {}, "org%2Frepo"),
+    ]:
+        calls, snap = run_seq(
+            "820",
+            {
+                "iid": 820,
+                "state": "opened",
+                "sha": mr_sha,
+                "detailed_merge_status": "mergeable",
+                "head_pipeline": {
+                    "id": 6661,
+                    "sha": merge_sha,
+                    "ref": "refs/merge-requests/820/merge",
+                    "status": "success",
+                    **pipe_extra,
+                },
+                **mr_extra,
+            },
+            commit_response=(0, json.dumps({"parent_ids": [target_sha, mr_sha]}), ""),
+        )
+        assert calls[1] == ["glab", "api", f"projects/{expected_proj}/repository/commits/{merge_sha}"], calls
+        assert snap["conclusion"] == "DONE", snap
+
+    # Fail closed on stale commit, first-parent-only match, short/invalid parent_ids, or API/JSON errors
+    for commit_resp in [
+        (0, json.dumps({"parent_ids": [target_sha, other_sha]}), ""),
+        (0, json.dumps({"parent_ids": [mr_sha, other_sha]}), ""),
+        (0, json.dumps({"parent_ids": [mr_sha]}), ""),
+        (0, json.dumps({"parent_ids": []}), ""),
+        (0, json.dumps({"parent_ids": [target_sha, 123]}), ""),
+        (0, json.dumps({"parent_ids": [None, mr_sha]}), ""),
+        (0, json.dumps({}), ""),
+        (0, json.dumps(["not-a-dict"]), ""),
+        (0, "not-json", ""),
+        (1, "", "HTTP 404 Not Found"),
+    ]:
+        calls, snap = run_seq(
+            "820",
+            {
+                "iid": 820,
+                "project_id": 1,
+                "state": "opened",
+                "sha": mr_sha,
+                "detailed_merge_status": "ci_must_pass",
+                "head_pipeline": {
+                    "id": 6654,
+                    "sha": merge_sha,
+                    "ref": "refs/merge-requests/820/merge",
+                    "status": "failed",
+                },
+            },
+            commit_response=commit_resp,
+        )
+        assert len(calls) == 2, (commit_resp, calls)
+        assert snap["conclusion"] == "WAIT" and snap["reason"] == "head pipeline does not match MR head", (commit_resp, snap)
+        assert snap["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, (commit_resp, snap)
+
+    # Fail closed with ZERO commit lookups for wrong ref, wrong MR IID, missing IID, or missing project
+    for bad_mr in [
+        {
+            "iid": 820,
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6654, "sha": merge_sha, "ref": "refs/merge-requests/818/merge", "status": "success"},
+        },
+        {
+            "iid": 820,
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6654, "sha": merge_sha, "ref": "refs/merge-requests/820/head", "status": "success"},
+        },
+        {
+            "iid": 820,
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6654, "sha": merge_sha, "ref": "refs/heads/main", "status": "success"},
+        },
+        {
+            "project_id": 1,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6654, "sha": merge_sha, "ref": "refs/merge-requests/820/merge", "status": "success"},
+        },
+        {
+            "iid": 820,
+            "state": "opened",
+            "sha": mr_sha,
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 6654, "sha": merge_sha, "ref": "refs/merge-requests/820/merge", "status": "success"},
+        },
+    ]:
+        calls, snap = run_seq("820", bad_mr)
+        assert len(calls) == 1, (bad_mr, calls)
+        assert snap["conclusion"] == "WAIT" and snap["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, (bad_mr, snap)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

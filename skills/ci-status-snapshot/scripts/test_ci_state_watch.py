@@ -772,6 +772,131 @@ def test_cli_rejects_empty_or_dash_selector() -> None:
             assert exc.code != 0, (bad, exc.code)
 
 
+def test_gitlab_merged_results_and_merge_train_lifecycle_scenarios() -> None:
+    import json
+
+    import ci_status_snapshot as css
+
+    mr_sha = "b1c07d7a4cab3a6888dc25ce02d11d86a14205d9"
+    pushed_sha = "9999999999999999999999999999999999999999"
+    target_sha = "0cb9d0313f220d448b8092c1933a700d782e749c"
+    merge_sha = "c30c4f6ab9dc5e539c81d9db33f6be57be52ee2c"
+    train_sha = "5f08960e8e2d204973ab6b861a4bf54e23058a67"
+
+    commits = {
+        merge_sha: {"id": merge_sha, "parent_ids": [target_sha, mr_sha]},
+        train_sha: {"id": train_sha, "parent_ids": [target_sha, mr_sha]},
+    }
+
+    def mr_820(
+        *,
+        state: str = "opened",
+        sha: str = mr_sha,
+        gate: str = "ci_still_running",
+        auto_merge: bool = False,
+        pipeline_id: int = 6661,
+        pipeline_sha: str = merge_sha,
+        pipeline_ref: str = "refs/merge-requests/820/merge",
+        pipeline_status: str = "running",
+    ) -> dict[str, object]:
+        return {
+            "iid": 820,
+            "project_id": 1,
+            "state": state,
+            "sha": sha,
+            "target_branch": "main",
+            "draft": False,
+            "detailed_merge_status": gate,
+            "merge_when_pipeline_succeeds": auto_merge,
+            "web_url": "https://gitlab.example.test/org/repo/-/merge_requests/820",
+            "head_pipeline": {
+                "id": pipeline_id,
+                "project_id": 1,
+                "sha": pipeline_sha,
+                "ref": pipeline_ref,
+                "status": pipeline_status,
+                "web_url": f"https://gitlab.example.test/org/repo/-/pipelines/{pipeline_id}",
+            },
+        }
+
+    def run_gitlab_watch(mr_payloads: list[dict[str, object]]) -> tuple[dict[str, object], int, int]:
+        polls = 0
+        payload_iter = iter(mr_payloads)
+        original_run = css.run
+
+        def fake_run(cmd: list[str], timeout: int = 25) -> tuple[int, str, str]:
+            nonlocal polls
+            path = cmd[-1]
+            if "/repository/commits/" in path:
+                sha = path.rsplit("/", 1)[-1]
+                return 0, json.dumps(commits[sha]), ""
+            polls += 1
+            return 0, json.dumps(next(payload_iter)), ""
+
+        css.run = fake_run
+        try:
+            event, exit_code = watch(
+                lambda: css.gitlab_snapshot("820"),
+                0,
+                1,
+                0,
+                sleep_fn=lambda _: None,
+            )
+        finally:
+            css.run = original_run
+        return event, exit_code, polls
+
+    # Scenario A: /merge running -> /merge failed wakes immediately with ACTION
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", pipeline_status="running"),
+        mr_820(gate="ci_must_pass", pipeline_status="failed"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "ACTION" and event["current"]["ci"]["pipeline_id"] == 6661, event
+
+    # Scenario B: /merge running -> /merge success + mergeable wakes immediately with DONE
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", pipeline_status="running"),
+        mr_820(gate="mergeable", pipeline_status="success"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "DONE" and event["current"]["ci"]["pipeline_id"] == 6661, event
+
+    # Scenario C: /merge running -> /train replacement wakes via pipeline_phase id change
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", pipeline_id=6661, pipeline_sha=merge_sha, pipeline_ref="refs/merge-requests/820/merge", pipeline_status="running"),
+        mr_820(gate="ci_still_running", auto_merge=True, pipeline_id=6669, pipeline_sha=train_sha, pipeline_ref="refs/merge-requests/820/train", pipeline_status="created"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "WAIT" and event["current"]["ci"]["pipeline_id"] == 6669, event
+
+    # Scenario D1: /train running -> /train failed wakes immediately with ACTION
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", auto_merge=True, pipeline_id=6669, pipeline_sha=train_sha, pipeline_ref="refs/merge-requests/820/train", pipeline_status="running"),
+        mr_820(gate="ci_must_pass", auto_merge=True, pipeline_id=6669, pipeline_sha=train_sha, pipeline_ref="refs/merge-requests/820/train", pipeline_status="failed"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "ACTION" and event["current"]["ci"]["pipeline_id"] == 6669, event
+
+    # Scenario D2: /train running -> merged wakes with DONE and real ci.pipeline_id
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", auto_merge=True, pipeline_id=6669, pipeline_sha=train_sha, pipeline_ref="refs/merge-requests/820/train", pipeline_status="running"),
+        mr_820(state="merged", gate="not_open", auto_merge=True, pipeline_id=6669, pipeline_sha=train_sha, pipeline_ref="refs/merge-requests/820/train", pipeline_status="success"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "DONE" and event["current"]["state"] == "merged", event
+    assert event["current"]["ci"]["pipeline_id"] == 6669 and event["current"]["ci"]["status"] == "success", event
+
+    # Scenario E: new push leaves stale /merge pipeline -> fails closed as head_mismatch (WAIT), wakes on head_sha move
+    event, code, polls = run_gitlab_watch([
+        mr_820(gate="ci_still_running", pipeline_id=6661, pipeline_sha=merge_sha, pipeline_ref="refs/merge-requests/820/merge", pipeline_status="running"),
+        mr_820(sha=pushed_sha, gate="ci_must_pass", pipeline_id=6661, pipeline_sha=merge_sha, pipeline_ref="refs/merge-requests/820/merge", pipeline_status="failed"),
+    ])
+    assert code == 0 and polls == 2 and event["event"] == "change", (code, polls, event)
+    assert event["current"]["conclusion"] == "WAIT" and event["current"]["head_sha"] == pushed_sha, event
+    assert event["current"]["ci"] == {"pipeline_id": None, "status": "head_mismatch", "url": None}, event
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

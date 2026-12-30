@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -207,8 +208,18 @@ def test_python_scripts_compile() -> None:
         assert (scripts_dir / name).is_file(), f"missing required script: {scripts_dir / name}"
     scripts = sorted(scripts_dir.glob("*.py"))
     assert scripts, f"no python scripts found in {scripts_dir}"
+    allowed_modules = sys.stdlib_module_names | {script.stem for script in scripts}
     for script in scripts:
-        ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+        source = script.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(script), feature_version=(3, 11))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in allowed_modules, f"non-stdlib import {alias.name!r} in {script.name}"
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0]
+                assert top in allowed_modules, f"non-stdlib import {node.module!r} in {script.name}"
 
 
 if __name__ == "__main__":
