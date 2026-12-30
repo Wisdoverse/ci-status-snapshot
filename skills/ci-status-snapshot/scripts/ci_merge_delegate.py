@@ -6,9 +6,10 @@ server-side auto-merge is enabled and CI is still running, it reports
 `delegated_auto_merge` instead of waiting. It intentionally has no blocking
 mode: this skill exists to avoid local CI polling.
 
-With --enable it also turns auto-merge on, guarded: one PUT at most, only for
-the MR's current head while that head's pipeline is running and postdates the
-newest target-branch change, then one re-read decides the result.
+With --enable it also turns auto-merge on, guarded: one PUT at most (with one
+guarded Merge Train POST fallback if GitLab rejects /merge for Merge Trains),
+only for the MR's current head while that head's pipeline is running and
+postdates the newest target-branch change, then one re-read decides the result.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ from ci_status_snapshot import (
     SUCCESS_STATES,
     classify_gitlab,
     gitlab_auto_merge_enabled,
+    gitlab_pipeline_head_mismatch,
+    gitlab_project_api_id,
     parse_gitlab_mr_url,
 )
 
@@ -77,12 +80,20 @@ def head_pipeline(data: dict[str, Any]) -> dict[str, Any]:
     return pipeline if isinstance(pipeline, dict) else {}
 
 
-def is_pipeline_head_mismatch(data: dict[str, Any], pipeline: dict[str, Any]) -> bool:
-    if first(pipeline, "id", "iid") is None:
-        return False
-    head = text(data.get("sha")).lower()
-    p_sha = text(pipeline.get("sha")).lower()
-    return bool(head and p_sha and p_sha != head)
+def is_pipeline_head_mismatch(
+    data: dict[str, Any],
+    pipeline: dict[str, Any],
+    *,
+    project: str | int | None = None,
+    hostname: str | None = None,
+) -> bool:
+    return gitlab_pipeline_head_mismatch(
+        data,
+        pipeline,
+        project=project,
+        hostname=hostname,
+        run_fn=run,
+    )
 
 
 def utc_now() -> str:
@@ -137,10 +148,8 @@ def resolve_target(project: str | None, selector: str) -> tuple[str | None, str,
     return url_hostname, resolved_project, mr
 
 
-def project_api_id(project: str) -> str:
-    if re.fullmatch(r"[0-9]+", project):
-        return project
-    return quote(project, safe="")
+def project_api_id(project: str | int) -> str:
+    return gitlab_project_api_id(project)
 
 
 def glab_api(
@@ -155,26 +164,60 @@ def glab_api(
     cmd.extend([path, *extra])
     code, out, err = run(cmd, timeout=timeout)
     if code != 0:
+        if err and out and out not in err:
+            return code, None, f"{err} | {out}"
         return code, None, err or out
     return 0, load_json_or_die(out, f"glab api {path}"), ""
 
 
-def failed_jobs(
-    project: str,
-    pipeline_id: Any,
-    hostname: str | None = None,
-) -> tuple[list[dict[str, Any]] | None, str]:
-    """Return (jobs, error). Never (empty list, "") on failure.
+FAILED_JOB_STATUSES = frozenset({"failed", "canceled", "cancelled", "manual"})
+MAX_BRIDGE_DEPTH = 2
 
-    An API/parse error that returned [] would read as "the pipeline failed but no
-    job failed", which sends the agent looking for a phantom infra problem. The
-    caller emits failed_jobs_error instead so the two cases stay distinguishable.
-    """
-    if pipeline_id in (None, ""):
+
+def _job_entry(job: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": job.get("id"),
+        "name": job.get("name"),
+        "stage": job.get("stage"),
+        "status": job.get("status"),
+        "failure_reason": job.get("failure_reason"),
+        "web_url": first(job, "web_url", "webUrl"),
+    }
+
+
+def _bridge_entry(bridge: dict[str, Any], downstream: dict[str, Any] | None) -> dict[str, Any]:
+    downstream_url = first(downstream, "web_url", "webUrl") if isinstance(downstream, dict) else None
+    return {
+        "id": bridge.get("id"),
+        "name": bridge.get("name"),
+        "stage": bridge.get("stage"),
+        "status": bridge.get("status"),
+        "failure_reason": bridge.get("failure_reason"),
+        "web_url": downstream_url or first(bridge, "web_url", "webUrl"),
+    }
+
+
+def _collect_failed_jobs(
+    project: str | int,
+    pipeline_id: Any,
+    hostname: str | None,
+    depth: int,
+    visited: set[tuple[str, str]],
+) -> tuple[list[dict[str, Any]] | None, str]:
+    if pipeline_id in (None, "") or isinstance(pipeline_id, bool):
         return None, "merge request has no head pipeline id"
+    proj_api = project_api_id(project)
+    pid_str = str(pipeline_id).strip()
+    if not pid_str:
+        return None, "merge request has no head pipeline id"
+    visit_key = (proj_api, pid_str)
+    if visit_key in visited:
+        return [], ""
+    visited.add(visit_key)
+
     try:
         code, data, err = glab_api(
-            f"projects/{project_api_id(project)}/pipelines/{pipeline_id}/jobs"
+            f"projects/{proj_api}/pipelines/{pid_str}/jobs"
             "?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual",
             hostname=hostname,
         )
@@ -185,21 +228,70 @@ def failed_jobs(
     if not isinstance(data, list) or not all(isinstance(job, dict) for job in data):
         return None, "unexpected jobs payload: expected a JSON list of objects"
 
-    jobs: list[dict[str, Any]] = []
-    for job in data:
-        if norm(job.get("status")) not in {"failed", "canceled", "cancelled", "manual"}:
-            continue
-        jobs.append(
-            {
-                "id": job.get("id"),
-                "name": job.get("name"),
-                "stage": job.get("stage"),
-                "status": job.get("status"),
-                "failure_reason": job.get("failure_reason"),
-                "web_url": first(job, "web_url", "webUrl"),
-            }
+    jobs = [_job_entry(job) for job in data if norm(job.get("status")) in FAILED_JOB_STATUSES]
+    if jobs or depth >= MAX_BRIDGE_DEPTH:
+        return jobs, ""
+
+    try:
+        b_code, bridges, b_err = glab_api(
+            f"projects/{proj_api}/pipelines/{pid_str}/bridges?per_page=100",
+            hostname=hostname,
         )
-    return jobs, ""
+    except SystemExit as exc:
+        return None, str(exc)
+    if b_code != 0:
+        return None, b_err or f"glab api exited {b_code}"
+    if not isinstance(bridges, list) or not all(isinstance(bridge, dict) for bridge in bridges):
+        return None, "unexpected bridges payload: expected a JSON list of objects"
+
+    collected: list[dict[str, Any]] = []
+    for bridge in bridges:
+        bridge_pipe = bridge.get("pipeline")
+        if isinstance(bridge_pipe, dict):
+            raw_bp_project = bridge_pipe.get("project_id")
+            if raw_bp_project is not None and not isinstance(raw_bp_project, bool) and str(raw_bp_project).strip():
+                visited.add((project_api_id(str(raw_bp_project).strip()), pid_str))
+        if norm(bridge.get("status")) not in FAILED_JOB_STATUSES:
+            continue
+        downstream = bridge.get("downstream_pipeline")
+        downstream_id = downstream.get("id") if isinstance(downstream, dict) else None
+        if downstream_id not in (None, "") and not isinstance(downstream_id, bool):
+            raw_ds_project = downstream.get("project_id")
+            ds_project: str | int = (
+                str(raw_ds_project).strip()
+                if raw_ds_project is not None
+                and not isinstance(raw_ds_project, bool)
+                and str(raw_ds_project).strip()
+                else project
+            )
+            child_jobs, child_err = _collect_failed_jobs(
+                ds_project,
+                downstream_id,
+                hostname=hostname,
+                depth=depth + 1,
+                visited=visited,
+            )
+            if not child_err and child_jobs:
+                collected.extend(child_jobs)
+                continue
+        collected.append(_bridge_entry(bridge, downstream if isinstance(downstream, dict) else None))
+    return collected, ""
+
+
+def failed_jobs(
+    project: str | int,
+    pipeline_id: Any,
+    hostname: str | None = None,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Return (jobs, error). Never (empty list, "") on failure.
+
+    An API/parse error that returned [] would read as "the pipeline failed but no
+    job failed", which sends the agent looking for a phantom infra problem. The
+    caller emits failed_jobs_error instead so the two cases stay distinguishable.
+    When direct /jobs returns [], follow parent-child bridges up to depth 2 so
+    child-pipeline failures surface concrete child jobs (or the bridge itself).
+    """
+    return _collect_failed_jobs(project, pipeline_id, hostname=hostname, depth=0, visited=set())
 
 
 def attach_failed_jobs(result: dict[str, Any], project: str, hostname: str | None = None) -> None:
@@ -275,7 +367,12 @@ def supervise_gitlab_mr(args: argparse.Namespace) -> int:
     # A head_pipeline for an older commit is treated as no pipeline for the new
     # head (never allowing --allow-no-pipeline to promote it), while MR-level
     # blockers like conflict/not_approved/draft still classify accurately.
-    stale_pipeline = norm(data.get("state")) not in {"merged", "closed"} and is_pipeline_head_mismatch(data, head_pipeline(data))
+    stale_pipeline = norm(data.get("state")) not in {"merged", "closed"} and is_pipeline_head_mismatch(
+        data,
+        head_pipeline(data),
+        project=project,
+        hostname=hostname,
+    )
     if stale_pipeline:
         result["pipeline_id"] = None
         result["pipeline_status"] = "unknown"
@@ -381,6 +478,7 @@ RETARGET_NOTE_AUTO = "this merge request now targets the"
 # only one some self-hosted GitLab versions report back) and auto_merge.
 # --field sends typed booleans; --method PUT stops glab defaulting to POST.
 ENABLE_FIELDS = ("--field", "merge_when_pipeline_succeeds=true", "--field", "auto_merge=true")
+TRAIN_ENABLE_FIELDS = ("--field", "when_pipeline_succeeds=true")
 
 
 def api_json(path: str, *extra: str, hostname: str | None = None) -> tuple[Any, str]:
@@ -426,7 +524,13 @@ def retarget_refusal(notes: Any, pipeline_created_at: Any) -> str:
     return "" if len(notes) < NOTES_PAGE_SIZE else "retarget_history_incomplete"
 
 
-def eligibility_refusal(data: dict[str, Any]) -> str:
+def eligibility_refusal(
+    data: dict[str, Any],
+    *,
+    project: str | int | None = None,
+    hostname: str | None = None,
+    pipeline_head_mismatch: bool | None = None,
+) -> str:
     """The first failed --enable precondition readable from the MR itself, or ""."""
     pipeline = head_pipeline(data)
     head = text(data.get("sha"))
@@ -440,7 +544,12 @@ def eligibility_refusal(data: dict[str, Any]) -> str:
         return "no_pipeline_observed"
     if not (text(pipeline.get("sha")) and first(pipeline, "status") and pipeline.get("created_at")):
         return "pipeline_metadata_missing"
-    if is_pipeline_head_mismatch(data, pipeline):
+    mismatch = (
+        is_pipeline_head_mismatch(data, pipeline, project=project, hostname=hostname)
+        if pipeline_head_mismatch is None
+        else pipeline_head_mismatch
+    )
+    if mismatch:
         return "pipeline_head_mismatch"
     if norm(pipeline.get("status")) != "running":
         return "pipeline_not_running"
@@ -464,7 +573,13 @@ def eligibility_refusal(data: dict[str, Any]) -> str:
     return ""
 
 
-def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[str, int, str]:
+def confirmed_outcome(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    project: str | int | None = None,
+    hostname: str | None = None,
+) -> tuple[str, int, str]:
     """(result, exit code, reason) from the single post-PUT read."""
     state = norm(after.get("state"))
     head_changed = text(after.get("sha")).lower() != text(before.get("sha")).lower()
@@ -487,7 +602,7 @@ def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[st
         same = (
             before_id is not None
             and after_id == before_id
-            and not is_pipeline_head_mismatch(after, after_pipe)
+            and not is_pipeline_head_mismatch(after, after_pipe, project=project, hostname=hostname)
         )
         after_status = norm(first(after_pipe, "status", "detailedStatus", "detailed_status"))
         if same and after_status in SUCCESS_STATES:
@@ -503,7 +618,7 @@ def confirmed_outcome(before: dict[str, Any], after: dict[str, Any]) -> tuple[st
         return "enable_not_confirmed", 3, "auto_merge_not_enabled"
     if first(after_pipe, "id", "iid") is None:
         return "enable_not_confirmed", 3, "no_pipeline_observed"
-    if is_pipeline_head_mismatch(after, after_pipe):
+    if is_pipeline_head_mismatch(after, after_pipe, project=project, hostname=hostname):
         return "enable_not_confirmed", 3, "pipeline_head_mismatch"
     after_status = norm(first(after_pipe, "status", "detailedStatus", "detailed_status"))
     detailed_merge = norm(first(after, "detailed_merge_status", "detailedMergeStatus"))
@@ -577,7 +692,8 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
 
     pipeline = head_pipeline(before)
     pipeline_status = norm(first(pipeline, "status", "detailedStatus", "detailed_status"))
-    if norm(before.get("state")) == "opened" and not is_pipeline_head_mismatch(before, pipeline):
+    before_mismatch: bool | None = None
+    if norm(before.get("state")) == "opened":
         _conclusion, cause, _reason = classify_gitlab(
             "opened",
             pipeline_status,
@@ -587,10 +703,17 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
             pipeline_observed=first(pipeline, "id", "iid") is not None,
         )
         if cause == "pipeline":
-            # terminal CI is triage, exactly as without --enable
-            return emit(f"pipeline_{pipeline_status}", before, 2, put_attempted=False)
+            before_mismatch = is_pipeline_head_mismatch(before, pipeline, project=project, hostname=hostname)
+            if not before_mismatch:
+                # terminal CI is triage, exactly as without --enable
+                return emit(f"pipeline_{pipeline_status}", before, 2, put_attempted=False)
 
-    refusal = eligibility_refusal(before)
+    refusal = eligibility_refusal(
+        before,
+        project=project,
+        hostname=hostname,
+        pipeline_head_mismatch=before_mismatch,
+    )
     if refusal:
         return emit("enable_refused", before, 3, reason=refusal, put_attempted=False)
 
@@ -608,24 +731,39 @@ def enable_gitlab_auto_merge(args: argparse.Namespace) -> int:
         return emit("delegated_auto_merge", before, 0, put_attempted=False)
 
     # exactly one PUT, never retried: the sha guard makes GitLab refuse (409)
-    # if the source head moved since the read above
+    # if the source head moved since the read above. Only when GitLab rejects
+    # standard /merge specifically because Merge Trains are enforced, make one
+    # guarded fallback POST to /merge_trains/merge_requests/<mr>.
+    head_sha = text(before.get("sha"))
     _response, put_error = api_json(
         f"{mr_path}/merge",
         "--method",
         "PUT",
         *ENABLE_FIELDS,
         "--raw-field",
-        f"sha={text(before.get('sha'))}",
+        f"sha={head_sha}",
         hostname=hostname,
     )
     extra: dict[str, Any] = {"put_attempted": True}
+    if put_error and "merge train" in put_error.lower():
+        extra["train_post_attempted"] = True
+        _train_response, train_error = api_json(
+            f"projects/{project_api_id(project)}/merge_trains/merge_requests/{mr}",
+            "--method",
+            "POST",
+            *TRAIN_ENABLE_FIELDS,
+            "--raw-field",
+            f"sha={head_sha}",
+            hostname=hostname,
+        )
+        put_error = train_error
     if put_error:
         extra["put_error"] = put_error
 
     after, error = api_json(mr_path, hostname=hostname)
     if error or not isinstance(after, dict):
         return api_error(error or "unexpected merge request payload: expected a JSON object", **extra)
-    result, code, reason = confirmed_outcome(before, after)
+    result, code, reason = confirmed_outcome(before, after, project=project, hostname=hostname)
     if reason:
         extra["reason"] = reason
     if put_error and reason == "auto_merge_not_enabled":
@@ -665,7 +803,8 @@ def main() -> int:
         action="store_true",
         help=(
             "Turn on GitLab auto-merge for the MR's current head: only while that head's pipeline "
-            "is running and was created after the newest target-branch change. One PUT at most, "
+            "is running and was created after the newest target-branch change. One PUT at most "
+            "(with one guarded Merge Train POST fallback if GitLab requires a Merge Train), "
             "never retried, then one re-read decides the result."
         ),
     )

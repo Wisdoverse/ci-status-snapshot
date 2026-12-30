@@ -4,7 +4,7 @@ Use the target project's checkout. A diagnostic request is read-only. Cancel or 
 
 ## Identify the blocker
 
-Reuse the delegate's job list if available. Otherwise set `pipeline_id` to the affected pipeline and fetch relevant metadata. Server-side `scope[]` filtering keeps failing, canceled, and manual jobs on page 1.
+Reuse the delegate's job list if available. On parent-child bridge pipelines where direct `/jobs` is empty, `ci_merge_delegate.py` follows failed, canceled, or manual bridges into downstream child pipelines up to depth 2, falling back to the bridge entry when no child job is readable. Otherwise set `pipeline_id` to the affected pipeline and fetch relevant metadata. Server-side `scope[]` filtering keeps failing, canceled, and manual jobs on page 1.
 
 ```bash
 set -o pipefail
@@ -12,6 +12,8 @@ glab api "projects/:fullpath/pipelines/$pipeline_id/jobs?per_page=100&scope[]=fa
     | jq -r '.[] | select(.status=="failed" or .status=="canceled" or .status=="manual")
              | [.id,.name,.stage,.status,.failure_reason,.web_url] | @tsv'
 ```
+
+If that list is empty on a parent-child pipeline, inspect `projects/:fullpath/pipelines/$pipeline_id/bridges?per_page=100` to locate the failing `downstream_pipeline.id` (or bridge failure) and run the `/jobs` query against the downstream pipeline.
 
 For manual jobs, identify the required action and who can take it. For blocking skipped CI, inspect pipeline rules and the merge gate. Neither needs a trace. For a failure or cancellation, set `job` to its ID and read only the useful tail.
 

@@ -254,6 +254,102 @@ def gitlab_auto_merge_enabled(data: dict[str, Any]) -> bool:
     return any(data.get(key) is True for key in GITLAB_AUTO_MERGE_KEYS)
 
 
+def gitlab_project_api_id(project: str | int) -> str:
+    raw = str(project).strip()
+    if re.fullmatch(r"[0-9]+", raw):
+        return raw
+    return quote(raw, safe="")
+
+
+def _gitlab_project_identifier(
+    data: dict[str, Any],
+    pipeline: dict[str, Any],
+    project: str | int | None = None,
+) -> str:
+    for candidate in (project, data.get("project_id"), pipeline.get("project_id")):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        raw = str(candidate).strip()
+        if raw and not raw.startswith("-"):
+            return raw
+    url_candidate = first(data, "web_url", "webUrl", "url")
+    if isinstance(url_candidate, str) and url_candidate.strip():
+        try:
+            parsed = parse_gitlab_mr_url(url_candidate)
+        except SystemExit:
+            parsed = None
+        if parsed is not None:
+            return parsed[1]
+    return ""
+
+
+def gitlab_pipeline_head_mismatch(
+    data: dict[str, Any],
+    pipeline: dict[str, Any],
+    *,
+    project: str | int | None = None,
+    hostname: str | None = None,
+    run_fn: Any = None,
+) -> bool:
+    """Return True when an observed GitLab head_pipeline does not match mr.sha.
+
+    Normal branch and detached-head MR pipelines match mr.sha directly with zero
+    extra API calls. Merged Results (refs/merge-requests/<iid>/merge) and Merge
+    Train (refs/merge-requests/<iid>/train) pipelines run on a synthetic merge
+    commit whose sha differs from mr.sha; when source_sha is absent, verify
+    that the commit's parent_ids[1:] contains mr.sha and fail closed otherwise.
+    """
+    if first(pipeline, "id", "iid") is None:
+        return False
+    head_sha = norm(data.get("sha"))
+    raw_pipeline_sha = str(first(pipeline, "sha") or "").strip()
+    pipeline_sha = raw_pipeline_sha.lower()
+    if not head_sha or not pipeline_sha or pipeline_sha == head_sha:
+        return False
+
+    source_sha = norm(first(pipeline, "source_sha", "sourceSha"))
+    if source_sha:
+        return source_sha != head_sha
+
+    mr_iid = data.get("iid")
+    if mr_iid is None or isinstance(mr_iid, bool):
+        return True
+    mr_iid_str = str(mr_iid).strip()
+    if not (mr_iid_str.isascii() and mr_iid_str.isdecimal()):
+        return True
+
+    ref = str(pipeline.get("ref") or "").strip()
+    if not re.fullmatch(rf"refs/merge-requests/{mr_iid_str}/(?:merge|train)", ref):
+        return True
+
+    if raw_pipeline_sha in {".", ".."}:
+        return True
+
+    project_id = _gitlab_project_identifier(data, pipeline, project)
+    if not project_id:
+        return True
+
+    api_path = f"projects/{gitlab_project_api_id(project_id)}/repository/commits/{quote(raw_pipeline_sha, safe='')}"
+    cmd = ["glab", "api"]
+    if hostname:
+        cmd.extend(["--hostname", hostname])
+    cmd.append(api_path)
+    caller = run if run_fn is None else run_fn
+    code, out, _err = caller(cmd)
+    if code != 0:
+        return True
+    try:
+        commit = json.loads(out)
+    except json.JSONDecodeError:
+        return True
+    if not isinstance(commit, dict):
+        return True
+    parent_ids = commit.get("parent_ids")
+    if not isinstance(parent_ids, list) or len(parent_ids) < 2 or not all(isinstance(p, str) for p in parent_ids):
+        return True
+    return not any(p.strip().lower() == head_sha for p in parent_ids[1:])
+
+
 def load_json_or_die(raw: str, source: str) -> Any:
     try:
         return json.loads(raw)
@@ -563,8 +659,11 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
             raise SystemExit("selector must not start with '-'")
     mr_url = parse_gitlab_mr_url(selector) if selector else None
     numeric_iid = bool(selector) and selector.isascii() and selector.isdecimal()
+    hostname: str | None = None
+    project_hint: str | None = None
     if mr_url is not None:
         hostname, project_path, mr_iid = mr_url
+        project_hint = project_path
         api_path = f"projects/{quote(project_path, safe='')}/merge_requests/{mr_iid}"
         cmd = ["glab", "api", "--hostname", hostname, api_path]
         source = f"glab api --hostname {hostname} {api_path}"
@@ -595,9 +694,12 @@ def gitlab_snapshot(selector: str | None, allow_no_pipeline: bool = False) -> di
     draft = bool(first(data, "draft", "work_in_progress", "workInProgress"))
     pipeline_id = first(pipeline, "id", "iid")
     pipeline_observed = pipeline_id is not None
-    head_sha = norm(data.get("sha"))
-    pipeline_sha = norm(first(pipeline, "sha"))
-    mismatch = pipeline_observed and bool(head_sha) and bool(pipeline_sha) and pipeline_sha != head_sha
+    mismatch = gitlab_pipeline_head_mismatch(
+        data,
+        pipeline,
+        project=project_hint,
+        hostname=hostname,
+    )
 
     conclusion, cause, reason = classify_gitlab(
         state,

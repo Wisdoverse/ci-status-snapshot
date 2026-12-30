@@ -21,14 +21,14 @@ Set `selector` to an MR IID or URL. An MR URL selector passes `--hostname <host>
 python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector "$selector" --json
 ```
 
-Read `result`, `state`, `sha`, `merge_status`, `auto_merge`, and `pipeline_status`. The delegate exits without waiting. Do not follow it with a second status helper on unchanged state. If `head_pipeline` has a SHA that differs from the MR head, read-only mode reports `no_pipeline_observed`. Under `--enable`, the same mismatch returns `enable_refused` with reason `pipeline_head_mismatch`.
+Read `result`, `state`, `sha`, `merge_status`, `auto_merge`, and `pipeline_status`. The delegate exits without waiting. Do not follow it with a second status helper on unchanged state. For Merged Results (`refs/merge-requests/<iid>/merge`) and Merge Train (`refs/merge-requests/<iid>/train`) pipelines whose `head_pipeline.sha` is a synthetic merge commit, both the snapshot and delegate accept the pipeline when `source_sha` matches `mr.sha` or when that commit's `parent_ids[1:]` contains `mr.sha`, and fail closed otherwise. On an unmatched SHA, read-only mode reports `no_pipeline_observed`, and `--enable` returns `enable_refused` with reason `pipeline_head_mismatch`.
 
 | Result | Exit | Next decision |
 | --- | --- | --- |
 | `merged` | 0 | Report the merge and the observed pipeline status. |
 | `delegated_auto_merge` | 0 | Delegation is active. Only watch if a later outcome is required and the request is still waiting. |
 | `waiting`, `no_pipeline_observed` | 0 | Check draft, gate, and pipeline evidence. Missing CI can still appear after a push. |
-| `pipeline_<status>` | 2 | Triage failed, canceled, manual, or blocking skipped CI. Reuse `failed_jobs`. A `failed_jobs_error` means the list is unavailable. |
+| `pipeline_<status>` | 2 | Triage failed, canceled, manual, or blocking skipped CI. Reuse `failed_jobs` (which traverses parent-child bridges when direct `/jobs` is empty). A `failed_jobs_error` means the list is unavailable. |
 | `closed_unmerged` | 3 | Report that no merge occurred. |
 | `merge_blocked` | 3 | Inspect `merge_status` and `auto_merge` separately. A conflict or requested change needs action. A pending approval such as `not_approved` can still arrive while watching. |
 | `pipeline_success_unmerged`, `pipeline_skipped_mergeable`, `mergeable_unmerged` | 3 | The MR remains open. Check the user's CI condition before an authorized merge. The last result requires the explicit no-CI exception. |
@@ -54,11 +54,11 @@ python3 "$SKILL_DIR/scripts/ci_merge_delegate.py" --selector "$selector" --enabl
 
 The helper checks the following before writing.
 
-- The MR is open and ready for review. Its identified pipeline is `running`, has a creation time, and matches the source SHA. The detailed gate must be mergeable or self-clearing. `--allow-no-pipeline` cannot bypass this check.
+- The MR is open and ready for review. Its identified pipeline is `running`, has a creation time, and matches the source SHA (directly, via `source_sha`, or via a verified `/merge` or `/train` merge commit parent). The detailed gate must be mergeable or self-clearing. `--allow-no-pipeline` cannot bypass this check.
 - The pipeline must postdate the latest manual or automatic target change. The helper reads the newest 100 notes once. A full page without a retarget, incomplete history, or unreadable comparison prevents the write.
-- If auto-merge is already enabled, the helper returns `delegated_auto_merge`. Otherwise it sends at most one PUT with the SHA and both `merge_when_pipeline_succeeds=true` and `auto_merge=true`. A bare PUT can merge immediately.
+- If auto-merge is already enabled, the helper returns `delegated_auto_merge`. Otherwise it sends at most one PUT with the SHA and both `merge_when_pipeline_succeeds=true` and `auto_merge=true`. A bare PUT can merge immediately. Only when GitLab rejects that PUT because Merge Trains are required does the helper issue one guarded fallback `POST projects/<project>/merge_trains/merge_requests/<mr>` with `when_pipeline_succeeds=true` and `sha=<head>` (`train_post_attempted=true`).
 
-After a PUT, one MR read determines the outcome. Inspect `put_attempted`, `put_error`, and `reason` when present. Never blindly retry a write, including after `api_error`.
+After a write, one MR read determines the outcome. Inspect `put_attempted`, `train_post_attempted`, `put_error`, and `reason` when present. Never blindly retry a write, including after `api_error`.
 
 | Result | Exit | What happened |
 | --- | --- | --- |

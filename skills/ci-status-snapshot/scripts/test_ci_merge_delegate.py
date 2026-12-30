@@ -385,8 +385,14 @@ SCENARIO_STUB = textwrap.dedent(
         path = argv[3]
     else:
         path = argv[1] if len(argv) > 1 else ""
-    if "--method" in argv:
+    if "/merge_trains/merge_requests/" in path:
+        key = "train"
+    elif "--method" in argv:
         key = "put"
+    elif "/repository/commits/" in path:
+        key = "commits"
+    elif "/bridges?" in path:
+        key = "bridges"
     elif "/notes?" in path:
         key = "notes"
     elif "/jobs?" in path:
@@ -1005,6 +1011,524 @@ def test_delegate_input_and_payload_hardening() -> None:
     assert calls == [
         ["api", "--hostname", "gitlab.other.example", "projects/group%2Fsub%2Frepo/merge_requests/396"]
     ], calls
+
+
+def test_delegate_merged_results_and_merge_train_sha_verification() -> None:
+    target_sha = "1" * 40
+    merge_sha = "2" * 40
+    train_sha = "3" * 40
+    stale_head = "4" * 40
+
+    merge_pipe = pipeline(id=6661, sha=merge_sha, ref="refs/merge-requests/396/merge", status="running")
+    train_pipe = pipeline(id=6669, sha=train_sha, ref="refs/merge-requests/396/train", status="running")
+    valid_commit = ok({"id": merge_sha, "parent_ids": [target_sha, HEAD.upper()]})
+    valid_train_commit = ok({"id": train_sha, "parent_ids": [target_sha, HEAD]})
+    stale_commit = ok({"id": merge_sha, "parent_ids": [target_sha, stale_head]})
+
+    # Read-only: valid /merge running + auto_merge delegates with one commit lookup
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body(iid=396, detailed_merge_status="ci_still_running", merge_when_pipeline_succeeds=True, head_pipeline=merge_pipe))],
+            "commits": [valid_commit],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge" and payload["pipeline_id"] == 6661, (payload, calls)
+    assert calls == [MR_GET, ["api", f"projects/115/repository/commits/{merge_sha}"]], calls
+
+    # Read-only: source_sha matches without any commit lookup
+    proc, calls = run_scenario(
+        {
+            "mr": [
+                ok(
+                    mr_body(
+                        iid=396,
+                        detailed_merge_status="ci_still_running",
+                        merge_when_pipeline_succeeds=True,
+                        head_pipeline=pipeline(id=6661, sha=merge_sha, source_sha=HEAD, ref="refs/merge-requests/396/merge"),
+                    )
+                )
+            ]
+        }
+    )
+    assert proc.returncode == 0 and result_of(proc)["result"] == "delegated_auto_merge" and calls == [MR_GET], calls
+
+    # Read-only: stale /merge failed pipeline fails closed to no_pipeline_observed (no /jobs lookup)
+    proc, calls = run_scenario(
+        {
+            "mr": [
+                ok(
+                    mr_body(
+                        iid=396,
+                        detailed_merge_status="ci_must_pass",
+                        head_pipeline=pipeline(id=6654, sha=merge_sha, ref="refs/merge-requests/396/merge", status="failed"),
+                    )
+                )
+            ],
+            "commits": [stale_commit],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "no_pipeline_observed" and payload["pipeline_id"] is None, payload
+    assert calls == [MR_GET, ["api", f"projects/115/repository/commits/{merge_sha}"]], calls
+
+    # --enable: valid /merge before -> /train after resolves once per MR payload (never duplicate commit lookup)
+    proc, calls = run_scenario(
+        {
+            "mr": [
+                ok(mr_body(iid=396, detailed_merge_status="ci_still_running", head_pipeline=merge_pipe)),
+                ok(mr_body(iid=396, detailed_merge_status="ci_still_running", merge_when_pipeline_succeeds=True, head_pipeline=train_pipe)),
+            ],
+            "commits": [valid_commit, valid_train_commit],
+            "notes": [ok([])],
+            "put": [ok(mr_body(iid=396, merge_when_pipeline_succeeds=True))],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge" and payload["pipeline_id"] == 6669, (payload, calls)
+    commit_calls = [c for c in calls if any("/repository/commits/" in arg for arg in c)]
+    assert commit_calls == [
+        ["api", f"projects/115/repository/commits/{merge_sha}"],
+        ["api", f"projects/115/repository/commits/{train_sha}"],
+    ], calls
+
+    # --enable: stale /merge failed checks commit ONCE (reused between terminal-CI check and eligibility_refusal)
+    proc, calls = run_scenario(
+        {
+            "mr": [
+                ok(
+                    mr_body(
+                        iid=396,
+                        detailed_merge_status="ci_must_pass",
+                        head_pipeline=pipeline(id=6654, sha=merge_sha, ref="refs/merge-requests/396/merge", status="failed"),
+                    )
+                )
+            ],
+            "commits": [stale_commit],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 3 and payload["result"] == "enable_refused" and payload["reason"] == "pipeline_head_mismatch", payload
+    assert calls == [MR_GET, ["api", f"projects/115/repository/commits/{merge_sha}"]], calls
+
+    # --enable: draft MR with running /merge pipeline refuses as draft with ZERO commit lookups
+    proc, calls = run_scenario(
+        {"mr": [ok(mr_body(iid=396, draft=True, head_pipeline=merge_pipe))]},
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 3 and payload["result"] == "enable_refused" and payload["reason"] == "draft", payload
+    assert calls == [MR_GET], calls
+
+    # --enable: merged on re-read with verified /train commit reports merged (not merged_before_ci)
+    proc, calls = run_scenario(
+        {
+            "mr": [
+                ok(mr_body(iid=396, detailed_merge_status="ci_still_running", head_pipeline=train_pipe)),
+                ok(
+                    mr_body(
+                        iid=396,
+                        state="merged",
+                        merge_commit_sha="d" * 40,
+                        detailed_merge_status="not_open",
+                        head_pipeline=pipeline(id=6669, sha=train_sha, ref="refs/merge-requests/396/train", status="success"),
+                    )
+                ),
+            ],
+            "commits": [valid_train_commit, valid_train_commit],
+            "notes": [ok([])],
+            "put": [ok(mr_body(iid=396, state="merged"))],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "merged" and payload["pipeline_id"] == 6669, (payload, calls)
+
+    # URL selector forwards --hostname to commit lookup
+    url = "https://gitlab.other.example/group/sub/repo/-/merge_requests/396"
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body(iid=396, detailed_merge_status="ci_still_running", merge_when_pipeline_succeeds=True, head_pipeline=train_pipe))],
+            "commits": [valid_train_commit],
+        },
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 0 and result_of(proc)["result"] == "delegated_auto_merge", proc.stdout
+    assert calls[1] == [
+        "api",
+        "--hostname",
+        "gitlab.other.example",
+        f"projects/group%2Fsub%2Frepo/repository/commits/{train_sha}",
+    ], calls
+
+
+def test_failed_jobs_bridge_traversal_and_fallbacks() -> None:
+    failed_mr = ok(mr_body(head_pipeline=pipeline(id=6654, status="failed"), detailed_merge_status="ci_must_pass"))
+
+    # Parent -> bridge -> child pipeline collects concrete child failed jobs (including cross-project int project_id)
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [
+                ok([]),
+                ok([
+                    {
+                        "id": 26501,
+                        "name": "frontend-verify-build",
+                        "stage": "test",
+                        "status": "failed",
+                        "failure_reason": "script_failure",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/26501",
+                    },
+                    {"id": 26502, "name": "ok-job", "stage": "test", "status": "success"},
+                ]),
+            ],
+            "bridges": [
+                ok([
+                    {
+                        "id": 26483,
+                        "name": "application-pipeline",
+                        "stage": "verify",
+                        "status": "failed",
+                        "failure_reason": "unknown_failure",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/26483",
+                        "downstream_pipeline": {
+                            "id": 6657,
+                            "project_id": 1,
+                            "status": "failed",
+                            "web_url": "https://gitlab.example.test/g/p/-/pipelines/6657",
+                        },
+                    },
+                    {"id": 26484, "name": "docs-pipeline", "stage": "verify", "status": "success"},
+                ])
+            ],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and payload["result"] == "pipeline_failed", payload
+    assert payload["failed_jobs"] == [
+        {
+            "id": 26501,
+            "name": "frontend-verify-build",
+            "stage": "test",
+            "status": "failed",
+            "failure_reason": "script_failure",
+            "web_url": "https://gitlab.example.test/g/p/-/jobs/26501",
+        }
+    ], payload
+    assert calls == [
+        MR_GET,
+        ["api", "projects/115/pipelines/6654/jobs?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual"],
+        ["api", "projects/115/pipelines/6654/bridges?per_page=100"],
+        ["api", "projects/1/pipelines/6657/jobs?per_page=100&scope[]=failed&scope[]=canceled&scope[]=manual"],
+    ], calls
+
+    # Depth-2 grandchild traversal succeeds; depth > 2 stops and falls back to bridge entry
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), ok([]), ok([{"id": 99, "name": "grandchild:test", "stage": "test", "status": "failed"}])],
+            "bridges": [
+                ok([{"id": 201, "name": "child-bridge", "stage": "s1", "status": "failed", "downstream_pipeline": {"id": 7001, "project_id": 115}}]),
+                ok([{"id": 202, "name": "grandchild-bridge", "stage": "s2", "status": "failed", "downstream_pipeline": {"id": 7002, "project_id": 115}}]),
+            ],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and [j["id"] for j in payload["failed_jobs"]] == [99], payload
+
+    # Depth bound stops at depth 2 without querying grandchild /bridges, falling back to bridge entry
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), ok([]), ok([])],
+            "bridges": [
+                ok([{"id": 201, "name": "child-bridge", "stage": "s1", "status": "failed", "downstream_pipeline": {"id": 7001, "project_id": 115}}]),
+                ok([
+                    {
+                        "id": 202,
+                        "name": "grandchild-bridge",
+                        "stage": "s2",
+                        "status": "failed",
+                        "failure_reason": "downstream_pipeline_creation_failed",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/202",
+                        "downstream_pipeline": {"id": 7002, "project_id": 115, "web_url": "https://gitlab.example.test/g/p/-/pipelines/7002"},
+                    }
+                ]),
+            ],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and payload["failed_jobs"] == [
+        {
+            "id": 202,
+            "name": "grandchild-bridge",
+            "stage": "s2",
+            "status": "failed",
+            "failure_reason": "downstream_pipeline_creation_failed",
+            "web_url": "https://gitlab.example.test/g/p/-/pipelines/7002",
+        }
+    ], payload
+    assert sum(1 for c in calls if any("/bridges?" in arg for arg in c)) == 2, calls
+
+    # Cycle (6654 -> 7001 -> 6654) terminates via visited set and falls back to bridge entry
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), ok([])],
+            "bridges": [
+                ok([{"id": 301, "name": "to-7001", "stage": "s1", "status": "failed", "downstream_pipeline": {"id": 7001, "project_id": 115}}]),
+                ok([
+                    {
+                        "id": 302,
+                        "name": "back-to-6654",
+                        "stage": "s2",
+                        "status": "failed",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/302",
+                        "downstream_pipeline": {"id": 6654, "project_id": 115},
+                    }
+                ]),
+            ],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and len(payload["failed_jobs"]) == 1 and payload["failed_jobs"][0]["id"] == 302, payload
+
+    # Cycle (path-based root -> numeric project_id bridge back to root) aliases root project_id in visited
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), ok([])],
+            "bridges": [
+                ok([
+                    {
+                        "id": 303,
+                        "name": "to-7001",
+                        "stage": "s1",
+                        "status": "failed",
+                        "pipeline": {"id": 6654, "project_id": 115},
+                        "downstream_pipeline": {"id": 7001, "project_id": 115},
+                    }
+                ]),
+                ok([
+                    {
+                        "id": 304,
+                        "name": "back-to-6654-by-id",
+                        "stage": "s2",
+                        "status": "failed",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/304",
+                        "downstream_pipeline": {"id": 6654, "project_id": 115},
+                    }
+                ]),
+            ],
+        },
+        project="group/project",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and len(payload["failed_jobs"]) == 1 and payload["failed_jobs"][0]["id"] == 304, payload
+    assert sum(1 for c in calls if any("/jobs?" in arg for arg in c)) == 2, calls
+
+    # Null downstream (YAML error / manual bridge) and unreadable downstream both fall back to bridge entries
+    proc, _ = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), fail("HTTP 403 Forbidden")],
+            "bridges": [
+                ok([
+                    {
+                        "id": 401,
+                        "name": "broken-yaml",
+                        "stage": "verify",
+                        "status": "failed",
+                        "failure_reason": "downstream_pipeline_creation_failed",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/401",
+                        "downstream_pipeline": None,
+                    },
+                    {
+                        "id": 402,
+                        "name": "private-child",
+                        "stage": "verify",
+                        "status": "failed",
+                        "web_url": "https://gitlab.example.test/g/p/-/jobs/402",
+                        "downstream_pipeline": {
+                            "id": 8888,
+                            "project_id": 999,
+                            "web_url": "https://gitlab.example.test/other/repo/-/pipelines/8888",
+                        },
+                    },
+                ])
+            ],
+        }
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 2 and payload["failed_jobs"] == [
+        {
+            "id": 401,
+            "name": "broken-yaml",
+            "stage": "verify",
+            "status": "failed",
+            "failure_reason": "downstream_pipeline_creation_failed",
+            "web_url": "https://gitlab.example.test/g/p/-/jobs/401",
+        },
+        {
+            "id": 402,
+            "name": "private-child",
+            "stage": "verify",
+            "status": "failed",
+            "failure_reason": None,
+            "web_url": "https://gitlab.example.test/other/repo/-/pipelines/8888",
+        },
+    ], payload
+
+    # Root /bridges error or invalid payload emits failed_jobs_error instead of failed_jobs: []
+    for bad_bridges in [fail("HTTP 500"), ok({"error": "bad"}), ok(["not-a-bridge"])]:
+        proc, _ = run_scenario({"mr": [failed_mr], "jobs": [ok([])], "bridges": [bad_bridges]})
+        payload = result_of(proc)
+        assert proc.returncode == 2 and payload["result"] == "pipeline_failed", (bad_bridges, payload)
+        assert "failed_jobs" not in payload and payload["failed_jobs_error"], (bad_bridges, payload)
+
+    # URL selector forwards --hostname to /bridges and downstream /jobs
+    url = "https://gitlab.other.example/group/sub/repo/-/merge_requests/396"
+    proc, calls = run_scenario(
+        {
+            "mr": [failed_mr],
+            "jobs": [ok([]), ok([{"id": 501, "name": "child-job", "stage": "test", "status": "failed"}])],
+            "bridges": [ok([{"id": 500, "name": "child", "stage": "s", "status": "failed", "downstream_pipeline": {"id": 6657, "project_id": 1}}])],
+        },
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 2 and result_of(proc)["failed_jobs"][0]["id"] == 501, proc.stdout
+    assert all(c[:3] == ["api", "--hostname", "gitlab.other.example"] for c in calls), calls
+
+
+def test_enable_merge_train_fallback() -> None:
+    train_path = "projects/115/merge_trains/merge_requests/396"
+    train_pairs = [
+        ("--method", "POST"),
+        ("--field", "when_pipeline_succeeds=true"),
+        ("--raw-field", f"sha={HEAD}"),
+    ]
+
+    # Primary PUT rejected with Merge Train error -> single guarded fallback POST succeeds -> delegated_auto_merge
+    scenario = {
+        "mr": [ok(mr_body()), ok(mr_body(merge_when_pipeline_succeeds=True))],
+        "notes": [ok([])],
+        "put": [fail("HTTP 422 Unprocessable Entity: Merge request must be added to a Merge Train")],
+        "train": [ok({"id": 1, "status": "idle"})],
+    }
+    proc, calls = run_scenario(scenario, "--enable")
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge", (payload, calls)
+    assert payload["put_attempted"] is True and payload["train_post_attempted"] is True, payload
+    assert "put_error" not in payload, payload
+    assert len(calls) == 5, calls
+    assert calls[0] == MR_GET and calls[1] == NOTES_GET and calls[4] == MR_GET, calls
+    train_call = calls[3]
+    assert train_call[:2] == ["api", train_path], train_call
+    for flag, value in train_pairs:
+        assert (flag, value) in pairs(train_call), (flag, value, train_call)
+
+    # URL selector carries --hostname on the fallback train POST
+    url = "https://gitlab.other.example/group/sub/repo/-/merge_requests/396"
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body(merge_when_pipeline_succeeds=True))],
+            "notes": [ok([])],
+            "put": [fail("HTTP 422 merge train required")],
+            "train": [ok({"id": 1})],
+        },
+        "--enable",
+        project=None,
+        selector=url,
+    )
+    assert proc.returncode == 0 and result_of(proc)["train_post_attempted"] is True, proc.stdout
+    assert all(c[:3] == ["api", "--hostname", "gitlab.other.example"] for c in calls), calls
+    assert calls[3][3] == "projects/group%2Fsub%2Frepo/merge_trains/merge_requests/396", calls
+
+    # Fallback train POST also fails and MR remains un-delegated -> api_error carrying train error
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body())],
+            "notes": [ok([])],
+            "put": [fail("HTTP 422 merge train required")],
+            "train": [fail("HTTP 422 Merge train is not available")],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 4 and payload["result"] == "api_error", (payload, calls)
+    assert payload["put_attempted"] is True and payload["train_post_attempted"] is True, payload
+    assert payload["put_error"] == "HTTP 422 Merge train is not available", payload
+    assert payload["last_error"] == "HTTP 422 Merge train is not available", payload
+    assert len(calls) == 5, calls
+
+    # Fallback train POST times out client-side but re-read shows delegation active -> delegated_auto_merge
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body(merge_when_pipeline_succeeds=True))],
+            "notes": [ok([])],
+            "put": [fail("HTTP 422 merge train required")],
+            "train": [fail("glab timed out", 124)],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge", payload
+    assert payload["train_post_attempted"] is True and payload["put_error"] == "glab timed out", payload
+
+    # Primary PUT prints status on stderr and nested JSON error body on stdout (real glab 422 split)
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body(merge_when_pipeline_succeeds=True))],
+            "notes": [ok([])],
+            "put": [
+                {
+                    "code": 1,
+                    "stderr": "glab: HTTP 422",
+                    "stdout": json.dumps({"message": {"base": ["Merge request must be added to a merge train"]}}),
+                }
+            ],
+            "train": [ok({"id": 1})],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 0 and payload["result"] == "delegated_auto_merge", (payload, calls)
+    assert payload["train_post_attempted"] is True and "put_error" not in payload, payload
+    assert len(calls) == 5, calls
+
+    # Non-merge-train PUT error with both stderr and stdout preserves both in put_error/last_error
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body())],
+            "notes": [ok([])],
+            "put": [{"code": 1, "stderr": "glab: HTTP 422", "stdout": '{"message":"Branch cannot be merged"}'}],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 4 and payload["result"] == "api_error", payload
+    assert "train_post_attempted" not in payload, payload
+    assert "glab: HTTP 422" in payload["put_error"] and "Branch cannot be merged" in payload["put_error"], payload
+    assert len(calls) == 4 and not any("/merge_trains/" in arg for c in calls for arg in c), calls
+
+    # Non-merge-train PUT error never attempts the merge_trains POST
+    proc, calls = run_scenario(
+        {
+            "mr": [ok(mr_body()), ok(mr_body())],
+            "notes": [ok([])],
+            "put": [fail("HTTP 422 Branch cannot be merged")],
+        },
+        "--enable",
+    )
+    payload = result_of(proc)
+    assert proc.returncode == 4 and payload["result"] == "api_error", payload
+    assert "train_post_attempted" not in payload, payload
+    assert len(calls) == 4 and not any("/merge_trains/" in arg for c in calls for arg in c), calls
 
 
 if __name__ == "__main__":
